@@ -1,0 +1,33 @@
+<!doctype html>
+<html lang="en" data-theme="dark">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="theme-color" content="#0A0F13" />
+    <meta name="description" content="SovereignAI — Sovereign, local-first AI execution platform for confidential workflows" />
+    <title>SovereignAI — Local AI Execution Control Plane</title>
+    <script>
+      (function () {
+        try {
+          var stored = localStorage.getItem("sovereign-theme");
+          var pref = stored === "light" || stored === "dark" || stored === "system" ? stored : "dark";
+          var resolved = pref === "system"
+            ? (window.matchMedia && window.matchMedia("(prefers-color-scheme: light)").matches ? "light" : "dark")
+            : pref;
+          document.documentElement.dataset.theme = resolved;
+          document.documentElement.dataset.themePref = pref;
+          document.documentElement.style.colorScheme = resolved;
+          var meta = document.querySelector('meta[name="theme-color"]');
+          if (meta) meta.setAttribute("content", resolved === "light" ? "#F3F6F8" : "#0A0F13");
+        } catch (e) {
+          document.documentElement.dataset.theme = "dark";
+          document.documentElement.style.colorScheme = "dark";
+        }
+      })();
+    </script>
+  </head>
+  <body>
+    <div id="root"></div>
+    <script type="module" src="/src/main.tsx"></script>
+  </body>
+</html>

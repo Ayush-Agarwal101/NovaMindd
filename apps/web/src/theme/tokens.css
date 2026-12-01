@@ -1,0 +1,156 @@
+/* ============================================================================
+   SovereignAI Design Tokens
+   Dark:  Midnight Operations
+   Light: Arctic Workspace
+   ============================================================================ */
+
+:root {
+  /* Typography */
+  --font-display: "Space Grotesk", "Plus Jakarta Sans", "Inter", "Segoe UI", system-ui, -apple-system, sans-serif;
+  --font-sans: "Inter", "IBM Plex Sans", "Segoe UI", system-ui, -apple-system, sans-serif;
+  --font-mono: "JetBrains Mono", "IBM Plex Mono", "SFMono-Regular", ui-monospace, Menlo, Consolas, monospace;
+
+  /* Spacing & Layout */
+  --sidebar-width: 248px;
+  --runtime-width: 304px;
+  --header-height: 62px;
+
+  /* Radii — disciplined industrial precision */
+  --radius-xs: 4px;
+  --radius-sm: 6px;
+  --radius-md: 8px;
+  --radius-lg: 12px;
+  --radius-pill: 999px;
+
+  /* Transitions */
+  --ease-out: cubic-bezier(0.16, 1, 0.3, 1);
+  --transition-fast: 140ms var(--ease-out);
+  --transition-base: 220ms var(--ease-out);
+}
+
+/* ============================================================================
+   DARK THEME — MIDNIGHT OPERATIONS (Default)
+   ============================================================================ */
+:root,
+:root[data-theme="dark"] {
+  --bg-app: #0A0F13;
+  --bg-sidebar: #0D1318;
+  --bg-workspace: #10171D;
+  --bg-surface: #141D24;
+  --bg-elevated: #172129;
+  --bg-hover: #1D2933;
+  --bg-active: #1A2C33;
+  --bg-input: #0D1419;
+  --bg-code: #080D11;
+  --bg-overlay: rgba(5, 9, 12, 0.74);
+
+  --border-subtle: #1E2A33;
+  --border-default: #293741;
+  --border-strong: #394B58;
+  --border-focus: #69DDB5;
+
+  --text-primary: #EDF3F5;
+  --text-secondary: #A2B1B9;
+  --text-muted: #7C8E99;
+  --text-inverse: #081210;
+
+  /* Brand & Semantic Accents */
+  --accent: #69DDB5;
+  --accent-hover: #7FE6C2;
+  --accent-strong: #4AC99F;
+  --accent-soft: rgba(105, 221, 181, 0.11);
+  --accent-border: rgba(105, 221, 181, 0.32);
+
+  --info: #83C7EF;
+  --info-soft: rgba(131, 199, 239, 0.12);
+  --info-border: rgba(131, 199, 239, 0.3);
+
+  --warning: #E8B46E;
+  --warning-soft: rgba(232, 180, 110, 0.12);
+  --warning-border: rgba(232, 180, 110, 0.32);
+
+  --danger: #E77E7E;
+  --danger-soft: rgba(231, 126, 126, 0.12);
+  --danger-border: rgba(231, 126, 126, 0.34);
+
+  --neutral-soft: rgba(162, 177, 185, 0.12);
+  --neutral-border: rgba(162, 177, 185, 0.25);
+
+  /* Pipeline Identity Tokens */
+  --pipe-document: #83C7EF;
+  --pipe-vision: #C3A3F5;
+  --pipe-reasoning: #69DDB5;
+  --pipe-coding: #E8B46E;
+
+  /* Shadows */
+  --shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.35);
+  --shadow-md: 0 8px 24px rgba(0, 0, 0, 0.42);
+  --shadow-lg: 0 20px 48px rgba(0, 0, 0, 0.56);
+  --focus-ring: 0 0 0 3px rgba(105, 221, 181, 0.2);
+
+  /* Subtle Technical Grid */
+  --grid-line: rgba(105, 221, 181, 0.04);
+}
+
+/* ============================================================================
+   LIGHT THEME — ARCTIC WORKSPACE
+   ============================================================================ */
+:root[data-theme="light"] {
+  --bg-app: #F1F5F7;
+  --bg-sidebar: #E8EFF2;
+  --bg-workspace: #F7FAFB;
+  --bg-surface: #FFFFFF;
+  --bg-elevated: #FFFFFF;
+  --bg-hover: #EAF1F4;
+  --bg-active: #E1F2EB;
+  --bg-input: #FFFFFF;
+  --bg-code: #F4F7F9;
+  --bg-overlay: rgba(15, 25, 32, 0.42);
+
+  --border-subtle: #DFE7EB;
+  --border-default: #CDD9DF;
+  --border-strong: #AFC0C9;
+  --border-focus: #147A5E;
+
+  --text-primary: #142028;
+  --text-secondary: #435661;
+  --text-muted: #5F737E;
+  --text-inverse: #FFFFFF;
+
+  /* Brand & Semantic Accents — Restrained Emerald & Slate */
+  --accent: #147A5E;
+  --accent-hover: #0F654D;
+  --accent-strong: #0D5944;
+  --accent-soft: rgba(20, 122, 94, 0.09);
+  --accent-border: rgba(20, 122, 94, 0.28);
+
+  --info: #1D6FA0;
+  --info-soft: rgba(29, 111, 160, 0.09);
+  --info-border: rgba(29, 111, 160, 0.26);
+
+  --warning: #9C6314;
+  --warning-soft: rgba(156, 99, 20, 0.1);
+  --warning-border: rgba(156, 99, 20, 0.28);
+
+  --danger: #B93B3B;
+  --danger-soft: rgba(185, 59, 59, 0.09);
+  --danger-border: rgba(185, 59, 59, 0.28);
+
+  --neutral-soft: rgba(67, 86, 97, 0.09);
+  --neutral-border: rgba(67, 86, 97, 0.22);
+
+  /* Pipeline Identity Tokens */
+  --pipe-document: #1D6FA0;
+  --pipe-vision: #6E48B3;
+  --pipe-reasoning: #147A5E;
+  --pipe-coding: #A66512;
+
+  /* Shadows */
+  --shadow-sm: 0 1px 2px rgba(15, 30, 40, 0.06);
+  --shadow-md: 0 6px 20px rgba(15, 30, 40, 0.08);
+  --shadow-lg: 0 18px 42px rgba(15, 30, 40, 0.14);
+  --focus-ring: 0 0 0 3px rgba(20, 122, 94, 0.16);
+
+  /* Subtle Technical Grid */
+  --grid-line: rgba(20, 122, 94, 0.05);
+}
