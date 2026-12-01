@@ -1,6 +1,6 @@
 # NovaMindd : SovereignAI
 
-> **A sovereign, local-first AI workbench for confidential document, image and coding workflows.**
+> **A sovereign, local-first AI execution platform for confidential industrial workflows.**
 
 SovereignAI is an AI workbench designed for environments where sensitive documents, internal knowledge, engineering workflows, and AI-generated actions must remain under organisational control.
 
@@ -20,7 +20,7 @@ SovereignAI is not intended to be another local chatbot. It is designed as a **c
 - [Non-Goals](#non-goals)
 - [Core Architecture](#core-architecture)
 - [How SovereignAI Works](#how-SovereignAI-works)
-- [Core Components](#core-components)
+- [Core Components](#core-components)`
 - [Model Orchestration](#model-orchestration)
 - [Adaptive Model Residency](#adaptive-model-residency)
 - [Knowledge and RAG](#knowledge-and-rag)
@@ -207,14 +207,6 @@ SovereignAI is **not** intended to be:
 - a production safety-critical system without deployment-specific validation.
 
 SovereignAI can integrate existing open-source AI components. Its focus is the **control plane that governs how those components are used together**.
-
-## Initial Release — Local Document Intelligence Workbench
-
-The first release is a single-user application running on one local machine. It accepts digital-text PDFs, extracts their text locally, preserves 1-based PDF page attribution, retrieves relevant passages, and answers questions with one local LLM. Answers include resolvable source/page references. When evidence is inadequate, the workbench explicitly reports insufficient evidence instead of presenting unsupported claims.
-
-The initial MVP scope above describes the first document-Q&A slice. The current prototype has since added local OCR, sandboxed ingestion, controlled document tools, multi-step reports, model routing, and a local vision path. See Project Status for the implemented state and limits; this does not change the original MVP acceptance criteria or claim production security.
-
-**MVP acceptance criteria:** upload and parse a bounded digital-text PDF; reject malformed, encrypted, unsupported, oversized and no-text inputs explicitly; retrieve passages with stable document/page references; return claims with citation references validated against evidence supplied to the model; abstain with an `insufficient_evidence` result when no evidence meets the evaluation-selected threshold or citation validation fails; keep API/frontend loopback-only; prove through tests that a client cannot select arbitrary host paths; and complete the workflow without remote inference or telemetry. Citation validation proves reference integrity, not that a passage semantically entails a claim; evaluate claim support on representative questions and disclose this limitation. Record measured resource use for the selected model and runtime. These criteria do not establish production security or general safety against malicious PDFs.
 
 ---
 
@@ -1010,36 +1002,86 @@ policies:
 
 The actual schema should be defined and versioned as implementation progresses.
 
-## Running the Local MVP
-
-Install the Python dependencies from the repository root and the locked web dependencies once:
-
-```bash
-python3 -m venv .venv
-.venv/bin/python -m pip install -e '.[dev]'
-npm ci --prefix apps/web
-```
-
-The API requires Linux `bubblewrap` (`bwrap`) and `prlimit` on `PATH`. PDF parsing runs in a Bubblewrap user/PID/network namespace with a read-only minimal runtime, bounded temporary storage and resource limits. If those controls are unavailable, upload fails closed; it does not fall back to parsing the PDF in the API process.
-
-Run the API and web workbench in separate terminals from the repository root:
-
-```bash
-.venv/bin/python -c 'from apps.api.sovereign_api.main import run; run()'
-npm --prefix apps/web run dev
-```
-
-The API binds to loopback and requires a private bearer token for all routes except health. During normal local startup, the loopback Vite development proxy reads the mode-restricted credential at `~/.local/share/sovereignai/auth/api-token` and adds it to proxied API requests; it is not exposed to browser JavaScript and is no longer printed to the terminal. The API still validates bearer, Host and Origin, and requires Origin on state-changing requests. The proxy runs as the same OS user and shares that local trust boundary. The web development server binds to `127.0.0.1`; open `http://127.0.0.1:5173`. Document deletion requires a visible browser confirmation and a short-lived, one-use approval bound to the current user, document, operation arguments and policy version.
-
-The default data directory is `~/.local/share/sovereignai`, with a 2 GiB total-storage limit and a 500-document limit. Uploads default to a maximum of 25 MiB and 500 PDF pages. These bounds are configurable with `SOVEREIGN_DATA_DIR`, `SOVEREIGN_MAX_UPLOAD_BYTES`, `SOVEREIGN_MAX_REQUEST_BYTES`, `SOVEREIGN_MAX_PDF_PAGES`, `SOVEREIGN_MAX_STORAGE_BYTES` and `SOVEREIGN_MAX_DOCUMENTS`.
-
-Text answer generation uses an Ollama-compatible API at `http://127.0.0.1:11434` and the local model router. `qwen2.5:3b` is the text model; the registry also includes `qwen3-vl:2b-instruct-q4_K_M` for vision. A custom `SOVEREIGN_OLLAMA_MODEL` must be registered in `core/inference/routing.py` or routing fails with `no_eligible_model`. Runtime and models must already be available locally; SovereignAI does not install or download models and never falls back to remote inference. An unavailable model produces an explicit API error.
-
 ---
 
 # Development Roadmap
 
-The current working state and immediate next task are maintained in `HANDOFF.md`. The source code, API schemas and tests are authoritative for implemented behaviour. The current focus is improving Unified Workflow result presentation, evidence-verification handling, reliable PDF/DOCX export and filename usability, followed by end-to-end frontend verification. Hybrid RAG, host-wide egress enforcement, online model downloads and automatic package installation remain outside the current scope. Do not describe deferred controls as implemented.
+## Phase 1 — Foundation
+
+- [ ] Repository structure
+- [ ] Configuration system
+- [ ] Model registry
+- [ ] Basic FastAPI service
+- [ ] Local model adapter interface
+- [ ] Structured logging
+
+## Phase 2 — Local Inference
+
+- [ ] Model provider abstraction
+- [ ] Model loading
+- [ ] Model unloading
+- [ ] Quantized model support
+- [ ] Model capability metadata
+- [ ] Basic router
+
+## Phase 3 — Knowledge Layer
+
+- [ ] Document ingestion
+- [ ] PDF processing
+- [ ] OCR
+- [ ] Chunking
+- [ ] BM25 index
+- [ ] Vector index
+- [ ] Reranking
+- [ ] Source metadata
+
+## Phase 4 — Control Plane
+
+- [ ] Policy engine
+- [ ] RBAC
+- [ ] Tool registry
+- [ ] Tool authorization
+- [ ] Resource policies
+- [ ] Model residency manager
+
+## Phase 5 — Secure Execution
+
+- [ ] Docker sandbox
+- [ ] Non-root execution
+- [ ] Restricted filesystem
+- [ ] Resource limits
+- [ ] Credential isolation
+- [ ] Egress policy
+- [ ] Security event logging
+
+## Phase 6 — Agentic Workflows
+
+- [ ] Planner
+- [ ] Typed tools
+- [ ] Structured tool calls
+- [ ] Tool result validation
+- [ ] Fail-closed behaviour
+- [ ] Human approval checkpoints
+
+## Phase 7 — Artifacts
+
+- [ ] Structured document IR
+- [ ] DOCX renderer
+- [ ] XLSX renderer
+- [ ] PPTX renderer
+- [ ] Artifact validation
+- [ ] Provenance attachment
+
+## Phase 8 — Evaluation
+
+- [ ] Routing benchmarks
+- [ ] VRAM measurements
+- [ ] Latency measurements
+- [ ] Model swap measurements
+- [ ] Retrieval evaluation
+- [ ] Security tests
+- [ ] Artifact correctness tests
+- [ ] End-to-end provenance tests
 
 ---
 
@@ -1245,13 +1287,31 @@ Routing, execution, validation and provenance should be measurable and auditable
 
 # Project Status
 
-SovereignAI is a local-first engineering prototype with a React 19/TypeScript workbench and a FastAPI backend. The current frontend has a modular application shell, Document, Vision, Coding and Reasoning workspaces, a Unified Workspace, model management, Execution & Trace, Settings, and Dark/Light/System themes. Document Intelligence supports local PDF/image ingestion, English Tesseract OCR, lexical Q&A, bounded page-aware summaries and approval-gated DOCX/XLSX/PPTX artifacts. Vision supports one PNG/JPEG/TIFF image per request for description, visual Q&A, diagram and chart tasks through a local vision model; outputs are model observations and are not independently verified. Coding supports local code generation, explanation, review, deterministic syntax analysis and separate explicit Python execution through the configured isolated runner. Unified Workflow uses deterministic backend templates to select and sequence existing Document, Vision, Reasoning and optional Coding stages; users review and approve plans before execution, and generated code is never executed automatically. Model orchestration traces report actual model calls and point-in-time memory observations. The user has live-tested Document and Reasoning workflows, a three-stage Document→Reasoning→Coding workflow, Vision tasks and standalone Coding execution. These are prototype smoke tests, not representative quality evaluations. In particular, an AxCell-generated script contained sample values not established by the paper, showing that syntactically valid model output can still be factually unreliable. A later financial workflow completed but displayed an evidence-verification warning; this remains to be investigated. The latest frontend refinement batch has also exposed remaining work in structured result rendering, full workflow PDF/DOCX export and filename tooltips. The complete workflow currently offers print-based PDF output; DOCX reuses a document-artifact path and is not yet a general multi-document workflow export. The latest production build and these result/export behaviours must be verified on the Ubuntu host. The platform has no cloud inference fallback or automatic model/package downloads. Host-wide API egress enforcement is not configured; sandbox isolation must not be described as a complete host/kernel security boundary. Citation/reference validation does not prove that a passage semantically supports a generated claim. See `HANDOFF.md` for the current task and verification state.
+SovereignAI is being developed as an engineering project / prototype.
 
 The repository is intended to evolve toward a working platform rather than remain a conceptual demonstration.
 
-The immediate development task and next verification steps are maintained in `HANDOFF.md`.
+The implementation priority is:
 
-Single-user local authentication, policy-gated operations, explicit approvals, bounded local audit records, Bubblewrap-isolated workers, deterministic artifacts, local model routing, OCR and the Vision path are implemented. Inspect the current source and tests before relying on any specific behaviour. Local development browser requests now receive the bearer through the trusted loopback proxy; the credential stays server-side. The prototype does not distinguish processes sharing the same OS account; its audit file is locally modifiable; current sandbox workers deny network but there is not yet a platform-wide configurable egress policy; and Bubblewrap does not establish a complete host/kernel security boundary. Do not claim production security, general prompt-injection resistance, representative OCR/vision quality or model correctness based on the current prototype.
+```text
+Control Plane
+      ↓
+Local Inference
+      ↓
+Private Knowledge
+      ↓
+Secure Execution
+      ↓
+Validation
+      ↓
+Artifacts
+      ↓
+Provenance
+      ↓
+Evaluation
+```
+
+Features should be considered complete only after they have corresponding tests.
 
 ---
 
