@@ -99,11 +99,33 @@ export type RuntimeSnapshot = {
   status: "available" | "unavailable";
   observed_at: string;
   models: RuntimeModel[];
+  resources: RuntimeResources;
   activity: {
     active_inferences: RuntimeActiveInference[];
     last_inference: RuntimeLastInference | null;
     workflow_stages: RuntimeWorkflowStage[];
   };
+};
+
+export type RuntimeResources = {
+  mode: "automatic" | "manual";
+  reserve_mib: number;
+  configured_budget_mib: number | null;
+  effective_budget_mib: number | null;
+  available_vram_mib: number | null;
+  gpu_name: string | null;
+  gpu_total_mib: number | null;
+  gpu_free_mib: number | null;
+  gpu_status: "available" | "unavailable";
+  ram_total_mib: number | null;
+  ram_available_mib: number | null;
+  ram_status: "available" | "unavailable";
+};
+
+export type ResourceSettings = {
+  mode: "automatic" | "manual";
+  manual_vram_budget_mib: number;
+  vram_reserve_mib: number;
 };
 
 export type RuntimeChange = {
@@ -282,6 +304,13 @@ export type PlatformModels = {
   downloads_available: boolean;
   removal_available: boolean;
   reason: string;
+};
+
+export type EmbeddingVerification = {
+  model_id: string;
+  capability: "embedding";
+  status: "verified";
+  dimensions: number;
 };
 
 export type StatusValue = {

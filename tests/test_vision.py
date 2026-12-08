@@ -7,6 +7,7 @@ import logging
 import pymupdf
 import pytest
 
+import apps.api.sovereign_api.main as api_main
 from apps.api.sovereign_api.config import Settings
 from apps.api.sovereign_api.main import create_app
 from core.control_plane.identity import LocalPrincipal, LocalSessionIdentity
@@ -18,7 +19,7 @@ from core.document_ai.vision import (
     analyze_images_together,
     source_reference,
 )
-from core.inference.provider import InferenceMetrics
+from core.inference.provider import InferenceMetrics, ProviderError
 from core.inference.routing import ModelRouter
 from tests.helpers import TEST_TOKEN, SyncASGITestClient
 
@@ -162,13 +163,11 @@ def test_vision_api_jointly_analyzes_heatmap_and_pareto_with_source_mapping(tmp_
     assert [(item["image_index"], item["image_count"]) for item in results] == [(1, 2), (2, 2)]
     assert results[0]["task_id"] != results[1]["task_id"]
     assert "Inspect all 2 supplied images" in provider.prompts[0]
-    assert "Set answer_critical=true for every finding value needed" in provider.prompts[0]
-    assert "Do not mark an answer-critical value supplementary" in provider.prompts[0]
-    assert "supplementary values must remain in findings" in provider.prompts[0]
-    assert "Every directly_readable finding must provide its non-empty extracted value" in provider.prompts[0]
-    assert "Every visual_estimate finding must provide its non-empty estimated value" in provider.prompts[0]
-    assert "even when answer_critical=false" in provider.prompts[0]
-    assert "mark the finding unavailable and set value to null" in provider.prompts[0]
+    assert "Set answer_critical=true for each finding needed" in provider.prompts[0]
+    assert "ensure its claim appears in final_answer" in provider.prompts[0]
+    assert "value field is optional for qualitative findings" in provider.prompts[0]
+    assert "For explicit numerical requests, include the numeric answer" in provider.prompts[0]
+    assert "unavailable with value=null" in provider.prompts[0]
     assert "a single image index is valid" in provider.prompts[0]
     assert "If no genuine cross-image contradiction exists, return an empty conflicts list." in provider.prompts[0]
     assert "Cell 4" in body["final_answer"] and "downtime" in body["final_answer"]
@@ -182,6 +181,68 @@ def test_vision_api_jointly_analyzes_heatmap_and_pareto_with_source_mapping(tmp_
     assert body["supporting_findings"][0]["source_refs"] == [results[0]["source_ref"]]
     assert body["supporting_findings"][1]["source_refs"] == [results[1]["source_ref"]]
     assert body["unresolved_information"][0]["image_indices"] == [1, 2]
+
+
+def test_standalone_vision_does_not_call_document_hybrid_retrieval(
+    tmp_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    calls: list[str] = []
+
+    class RetrievalSpy:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        async def index_document(self, *args, **kwargs):
+            calls.append("index")
+
+        async def retrieve(self, *args, **kwargs):
+            calls.append("retrieve")
+            return []
+
+        def delete_document(self, *args, **kwargs):
+            calls.append("delete")
+
+    monkeypatch.setattr(api_main, "HybridRetriever", RetrievalSpy)
+    app = create_app(
+        Settings(data_dir=tmp_path / "private-data"),
+        FakeVisionProvider(),
+        api_token=TEST_TOKEN,
+        image_validator=FakeImageValidator(),
+    )
+    with SyncASGITestClient(app) as client:
+        response = client.post(
+            "/api/vision/analyze",
+            data={"task_kind": "visual_question", "question": "What is shown?"},
+            files={"file": ("image.png", b"PRIVATE_PIXEL_BYTES", "image/png")},
+        )
+
+    assert response.status_code == 200
+    assert calls == []
+
+
+def test_vision_rejects_more_than_four_images_before_preprocessing(tmp_path) -> None:
+    validator = FakeImageValidator()
+    provider = FakeVisionProvider()
+    app = create_app(
+        Settings(data_dir=tmp_path / "private-data"),
+        provider,
+        api_token=TEST_TOKEN,
+        image_validator=validator,
+    )
+    with SyncASGITestClient(app) as client:
+        response = client.post(
+            "/api/vision/analyze",
+            data={"task_kind": "description"},
+            files=[
+                ("files", (f"image-{index}.png", b"PRIVATE_PIXEL_BYTES", "image/png"))
+                for index in range(5)
+            ],
+        )
+
+    assert response.status_code == 422
+    assert response.json()["error"]["code"] == "vision_image_count_invalid"
+    assert validator.calls == 0
+    assert provider.calls == 0
 
 
 def test_vision_authorization_denial_happens_before_image_validation_or_inference(tmp_path) -> None:
@@ -255,15 +316,15 @@ def test_vision_api_returns_no_eligible_model_without_text_fallback(tmp_path) ->
 
 
 def test_joint_vision_json_failure_logs_only_safe_completion_metadata(tmp_path, caplog) -> None:
-    malformed_response = '{"final_answer":"PRIVATE_MODEL_OUTPUT'
+    malformed_response = '{"final_answer":"' + ("x" * 10_954)
 
     class MalformedMetricsProvider:
         def __init__(self) -> None:
             self.last_metrics = InferenceMetrics(
                 wall_seconds=1.0,
-                prompt_tokens=6200,
-                generated_tokens=256,
-                done=False,
+                prompt_tokens=5279,
+                generated_tokens=2913,
+                done=True,
                 done_reason="length",
                 response_chars=len(malformed_response),
             )
@@ -281,7 +342,14 @@ def test_joint_vision_json_failure_logs_only_safe_completion_metadata(tmp_path, 
         with SyncASGITestClient(app) as client:
             response = client.post(
                 "/api/vision/analyze",
-                data={"task_kind": "description"},
+                data={
+                    "task_kind": "visual_question",
+                    "question": (
+                        "Identify the highest defect-rate cell in the heatmap and the two "
+                        "largest downtime causes. Calculate the combined share of the top two "
+                        "downtime causes."
+                    ),
+                },
                 files=[
                     ("files", ("first.png", b"PRIVATE_PIXEL_BYTES", "image/png")),
                     ("files", ("second.png", b"PRIVATE_PIXEL_BYTES_2", "image/png")),
@@ -292,18 +360,18 @@ def test_joint_vision_json_failure_logs_only_safe_completion_metadata(tmp_path, 
     error = response.json()["error"]
     assert error["code"] == "vision_output_invalid"
     diagnostics = error["diagnostics"]
-    assert diagnostics["response_chars"] == len(malformed_response)
+    assert diagnostics["response_chars"] == 10971
     assert 0 <= diagnostics["json_error_position"] <= len(malformed_response)
     assert diagnostics["json_error_line"] == 1
     assert diagnostics["json_error_column"] > 0
     log = caplog.text
     assert "validation_category=model_json_malformed" in log
-    assert "provider_done=False" in log
+    assert "provider_done=True" in log
     assert "provider_done_reason=length" in log
-    assert "prompt_eval_count=6200" in log
-    assert "eval_count=256" in log
-    assert f"response_chars={len(malformed_response)}" in log
-    assert "PRIVATE_MODEL_OUTPUT" not in log
+    assert "prompt_eval_count=5279" in log
+    assert "eval_count=2913" in log
+    assert "response_chars=10971" in log
+    assert "x" * 80 not in log
     assert "PRIVATE_PIXEL_BYTES" not in log
 
 
@@ -454,8 +522,186 @@ def test_joint_vision_answers_independent_question_parts_from_relevant_images() 
     assert "V-2 (Image 2)" in draft.final_answer
     assert results[0].source_ref == tasks[0].source_ref
     assert results[1].source_ref == tasks[1].source_ref
-    assert "do not search for every requested fact in every image" in provider.prompt
-    assert "Use unresolved only when requested information cannot be established" in provider.prompt
+    assert "evaluate each image independently" in provider.prompt.casefold()
+    assert "Use unresolved only for requested information" in provider.prompt
+
+
+def test_two_image_visual_question_uses_concise_schema_and_keeps_critical_evidence() -> None:
+    class TargetedQuestionProvider:
+        async def generate_vision(self, prompt, response_schema, image_bytes):
+            self.prompt = prompt
+            self.schema = response_schema
+            self.images = image_bytes
+            return json.dumps({
+                "final_answer": (
+                    "Cell 4 has the highest defect rate (Image 1). The largest downtime causes "
+                    "are maintenance delays (31%) and bearing failure (24%); together they "
+                    "account for 55% (Image 2)."
+                ),
+                "findings": [
+                    {
+                        "finding_id": "finding-1",
+                        "statement": "Highest defect-rate cell.",
+                        "value": "Cell 4",
+                        "answer_critical": True,
+                        "evidence_status": "directly_readable",
+                        "image_indices": [1],
+                    },
+                    {
+                        "finding_id": "finding-2",
+                        "statement": "Largest downtime cause.",
+                        "value": "Maintenance delays, 31%",
+                        "answer_critical": True,
+                        "evidence_status": "directly_readable",
+                        "image_indices": [2],
+                    },
+                    {
+                        "finding_id": "finding-3",
+                        "statement": "Second-largest downtime cause.",
+                        "value": "Bearing failure, 24%",
+                        "answer_critical": True,
+                        "evidence_status": "directly_readable",
+                        "image_indices": [2],
+                    },
+                    {
+                        "finding_id": "finding-4",
+                        "statement": "Combined share of the top two causes.",
+                        "value": "55%",
+                        "answer_critical": True,
+                        "evidence_status": "visual_estimate",
+                        "image_indices": [2],
+                    },
+                ],
+                "conflicts": [],
+                "unresolved": [],
+            }), "qwen3-vl:2b-instruct-q4_K_M"
+
+    tasks = [
+        VisionTask(
+            task_id=f"targeted-{index}",
+            task_kind=VisionTaskKind.VISUAL_QUESTION,
+            question=(
+                "Identify the highest defect-rate cell in the heatmap and the two largest "
+                "downtime causes. Calculate the combined share of the top two downtime causes."
+            ),
+            source_ref=source_reference(f"targeted-image-{index}".encode()),
+            image_index=index,
+            image_count=2,
+        )
+        for index in (1, 2)
+    ]
+    provider = TargetedQuestionProvider()
+    draft, results, _ = asyncio.run(analyze_images_together(
+        tasks,
+        normalized_pngs=[b"first-small-png", b"second-small-png"],
+        dimensions=[(640, 480), (640, 480)],
+        provider=provider,
+    ))
+
+    assert "Cell 4" in draft.final_answer and "31%" in draft.final_answer
+    assert "24%" in draft.final_answer and "55%" in draft.final_answer
+    assert [finding.image_indices for finding in draft.findings] == [[1], [2], [2], [2]]
+    assert all(finding.answer_critical for finding in draft.findings)
+    assert [result.source_ref for result in results] == [task.source_ref for task in tasks]
+    assert "minimum answer-critical findings" in provider.prompt
+    assert "value is optional" in provider.prompt
+    assert '"value":"17.4%"' in provider.prompt
+    assert "Examples are formats only; never copy their claims" in provider.prompt
+    assert "Never omit a requested answer-critical fact" in provider.prompt
+    assert "Do not add per-image descriptions" in provider.prompt
+    schema = provider.schema
+    assert schema["properties"]["findings"]["maxItems"] == 8
+    assert schema["properties"]["conflicts"]["maxItems"] == 2
+    assert schema["properties"]["unresolved"]["maxItems"] == 4
+    assert schema["$defs"]["JointVisionFinding"]["properties"]["statement"]["maxLength"] == 180
+    finding_schema = schema["$defs"]["JointVisionFinding"]
+    assert "value" not in finding_schema["required"]
+    value_schema = finding_schema["properties"]["value"]
+    assert value_schema["anyOf"] == [
+        {"maxLength": 120, "type": "string"},
+        {"type": "null"},
+    ]
+    assert "Null is valid for qualitative findings" in value_schema["description"]
+
+
+def test_targeted_joint_question_rejects_findings_over_its_strict_output_limit() -> None:
+    class ExcessiveFindingsProvider:
+        async def generate_vision(self, prompt, response_schema, image_bytes):
+            return json.dumps({
+                "final_answer": "Answer.",
+                "findings": [
+                    {
+                        "finding_id": f"finding-{index}",
+                        "statement": f"Finding {index}.",
+                        "value": str(index),
+                        "answer_critical": False,
+                        "evidence_status": "directly_readable",
+                        "image_indices": [1],
+                    }
+                    for index in range(1, 10)
+                ],
+                "conflicts": [],
+                "unresolved": [],
+            }), "qwen3-vl:2b-instruct-q4_K_M"
+
+    tasks = [
+        VisionTask(
+            task_id=f"bounded-{index}",
+            task_kind=VisionTaskKind.VISUAL_QUESTION,
+            question="What values are shown?",
+            source_ref=source_reference(f"bounded-image-{index}".encode()),
+            image_index=index,
+            image_count=2,
+        )
+        for index in (1, 2)
+    ]
+    with pytest.raises(ProviderError) as error:
+        asyncio.run(analyze_images_together(
+            tasks,
+            normalized_pngs=[b"one", b"two"],
+            dimensions=[(20, 20), (20, 20)],
+            provider=ExcessiveFindingsProvider(),
+        ))
+    assert error.value.code == "vision_output_invalid"
+
+
+def test_joint_vision_rejects_json_completed_at_ollama_length_limit() -> None:
+    class LengthLimitedProvider:
+        last_metrics = InferenceMetrics(
+            wall_seconds=1,
+            done=True,
+            done_reason="length",
+            prompt_tokens=5279,
+            generated_tokens=2913,
+        )
+
+        async def generate_vision(self, prompt, response_schema, image_bytes):
+            return json.dumps({
+                "final_answer": "The requested values are unclear.",
+                "findings": [],
+                "conflicts": [],
+                "unresolved": [],
+            }), "qwen3-vl:2b-instruct-q4_K_M"
+
+    tasks = [
+        VisionTask(
+            task_id=f"length-{index}",
+            task_kind=VisionTaskKind.VISUAL_QUESTION,
+            question="Identify the requested values.",
+            source_ref=source_reference(f"length-image-{index}".encode()),
+            image_index=index,
+            image_count=2,
+        )
+        for index in (1, 2)
+    ]
+    with pytest.raises(ProviderError, match="reached its generation limit") as error:
+        asyncio.run(analyze_images_together(
+            tasks,
+            normalized_pngs=[b"one", b"two"],
+            dimensions=[(20, 20), (20, 20)],
+            provider=LengthLimitedProvider(),
+        ))
+    assert error.value.code == "vision_output_invalid"
 
 
 def test_joint_vision_deduplicates_repeated_findings_and_description_sentences() -> None:
@@ -509,7 +755,7 @@ def test_joint_vision_deduplicates_repeated_findings_and_description_sentences()
     tasks = [
         VisionTask(
             task_id=f"repeat-{index}",
-            task_kind=VisionTaskKind.VISUAL_QUESTION,
+            task_kind=VisionTaskKind.CHART_INTERPRETATION,
             question="What are the chart peak and minimum, and the valve label?",
             source_ref=source_reference(f"repeat-image-{index}".encode()),
             image_index=index,
@@ -714,21 +960,79 @@ def test_joint_vision_handles_values_omitted_from_final_answer(
 
 
 @pytest.mark.parametrize("evidence_status", ["directly_readable", "visual_estimate"])
-def test_joint_vision_supplementary_findings_still_require_values(
-    evidence_status: str,
+@pytest.mark.parametrize("value_mode", ["omitted", "null"])
+def test_joint_vision_accepts_qualitative_readable_findings_without_value(
+    evidence_status: str, value_mode: str
 ) -> None:
-    from core.inference.provider import ProviderError
+    class QualitativeProvider:
+        async def generate_vision(self, prompt, response_schema, image_bytes):
+            finding = {
+                "finding_id": "finding-1",
+                "statement": "Cell C3 has the highest defect rate.",
+                "answer_critical": True,
+                "evidence_status": evidence_status,
+                "image_indices": [1],
+            }
+            if value_mode == "null":
+                finding["value"] = None
+            return (json.dumps({
+                "final_answer": "Cell C3 has the highest defect rate (Image 1).",
+                "findings": [finding],
+                "conflicts": [],
+                "unresolved": [],
+            }), "qwen3-vl:2b-instruct-q4_K_M")
 
-    class MissingValueProvider:
+    tasks = [
+        VisionTask(
+            task_id=f"qualitative-{index}",
+            task_kind=VisionTaskKind.VISUAL_QUESTION,
+            question="Which cell has the highest defect rate?",
+            source_ref=source_reference(f"qualitative-image-{index}".encode()),
+            image_index=index,
+            image_count=2,
+        )
+        for index in (1, 2)
+    ]
+    draft, _, _ = asyncio.run(analyze_images_together(
+        tasks,
+        normalized_pngs=[b"one", b"two"],
+        dimensions=[(20, 20), (20, 20)],
+        provider=QualitativeProvider(),
+    ))
+    assert draft.findings[0].statement == "Cell C3 has the highest defect rate."
+    assert draft.findings[0].value is None
+    assert draft.findings[0].answer_critical is True
+    assert draft.findings[0].image_indices == [1]
+
+
+@pytest.mark.parametrize(
+    ("final_answer", "finding_statement", "expected_reason"),
+    [
+        (
+            "The largest share is shown on the chart.",
+            "The largest share is from cause A.",
+            "numeric visual answer is missing",
+        ),
+        (
+            "The combined share is 55% (Image 1).",
+            "The two causes are largest.",
+            "numeric answer is unsupported by critical findings",
+        ),
+    ],
+)
+def test_joint_vision_numeric_question_requires_numeric_critical_evidence(
+    final_answer: str, finding_statement: str, expected_reason: str
+) -> None:
+    class NumericAnswerProvider:
         async def generate_vision(self, prompt, response_schema, image_bytes):
             return (json.dumps({
-                "final_answer": "The image shows a process diagram.",
+                "final_answer": final_answer,
                 "findings": [{
                     "finding_id": "finding-1",
-                    "statement": "A supplementary detail is present.",
+                    "statement": finding_statement,
                     "value": None,
-                    "answer_critical": False,
-                    "evidence_status": evidence_status,
+                    "answer_critical": True,
+                    "evidence_status": "directly_readable",
                     "image_indices": [1],
                 }],
                 "conflicts": [],
@@ -737,10 +1041,10 @@ def test_joint_vision_supplementary_findings_still_require_values(
 
     tasks = [
         VisionTask(
-            task_id=f"supplementary-{index}",
-            task_kind=VisionTaskKind.DIAGRAM_INTERPRETATION,
-            question="Describe the process diagram",
-            source_ref=source_reference(f"supplementary-image-{index}".encode()),
+            task_id=f"numeric-{index}",
+            task_kind=VisionTaskKind.VISUAL_QUESTION,
+            question="Calculate the combined share of the top two causes.",
+            source_ref=source_reference(f"numeric-image-{index}".encode()),
             image_index=index,
             image_count=2,
         )
@@ -751,10 +1055,103 @@ def test_joint_vision_supplementary_findings_still_require_values(
             tasks,
             normalized_pngs=[b"one", b"two"],
             dimensions=[(20, 20), (20, 20)],
-            provider=MissingValueProvider(),
+            provider=NumericAnswerProvider(),
         ))
     assert error.value.code == "vision_output_invalid"
-    assert str(error.value.__cause__) == "readable finding has no value"
+    assert expected_reason in str(error.value.__cause__)
+
+
+def test_joint_vision_allows_numerical_question_when_critical_measurement_is_unavailable() -> None:
+    class UnavailableNumericProvider:
+        async def generate_vision(self, prompt, response_schema, image_bytes):
+            return (json.dumps({
+                "final_answer": "The combined share cannot be established from these images.",
+                "findings": [{
+                    "finding_id": "finding-1",
+                    "statement": "The downtime percentages are not shown.",
+                    "value": None,
+                    "answer_critical": True,
+                    "evidence_status": "unavailable",
+                    "image_indices": [2],
+                }],
+                "conflicts": [],
+                "unresolved": [{
+                    "description": "The downtime percentages are not shown.",
+                    "image_indices": [2],
+                }],
+            }), "qwen3-vl:2b-instruct-q4_K_M")
+
+    tasks = [
+        VisionTask(
+            task_id=f"unavailable-numeric-{index}",
+            task_kind=VisionTaskKind.VISUAL_QUESTION,
+            question="Calculate the combined share of the top two causes.",
+            source_ref=source_reference(f"unavailable-numeric-{index}".encode()),
+            image_index=index,
+            image_count=2,
+        )
+        for index in (1, 2)
+    ]
+    draft, _, _ = asyncio.run(analyze_images_together(
+        tasks,
+        normalized_pngs=[b"one", b"two"],
+        dimensions=[(20, 20), (20, 20)],
+        provider=UnavailableNumericProvider(),
+    ))
+
+    assert draft.findings[0].evidence_status == "unavailable"
+    assert draft.findings[0].value is None
+    assert draft.unresolved[0].image_indices == [2]
+
+
+@pytest.mark.parametrize(
+    ("statement", "value", "reason"),
+    [
+        ("   ", None, "finding statement is not meaningful"),
+        ("x", None, "finding statement is not meaningful"),
+        ("A qualitative claim.", "  ", "finding value is empty"),
+    ],
+)
+def test_joint_vision_rejects_blank_finding_text(
+    statement: str, value: str | None, reason: str
+) -> None:
+    class BlankFindingProvider:
+        async def generate_vision(self, prompt, response_schema, image_bytes):
+            return (json.dumps({
+                "final_answer": "A qualitative claim is visible.",
+                "findings": [{
+                    "finding_id": "finding-1",
+                    "statement": statement,
+                    "value": value,
+                    "answer_critical": True,
+                    "evidence_status": "directly_readable",
+                    "image_indices": [1],
+                }],
+                "conflicts": [],
+                "unresolved": [],
+            }), "qwen3-vl:2b-instruct-q4_K_M")
+
+    tasks = [
+        VisionTask(
+            task_id=f"blank-{index}",
+            task_kind=VisionTaskKind.VISUAL_QUESTION,
+            question="Which cell is highlighted?",
+            source_ref=source_reference(f"blank-image-{index}".encode()),
+            image_index=index,
+            image_count=2,
+        )
+        for index in (1, 2)
+    ]
+    with pytest.raises(ProviderError) as error:
+        asyncio.run(analyze_images_together(
+            tasks,
+            normalized_pngs=[b"one", b"two"],
+            dimensions=[(20, 20), (20, 20)],
+            provider=BlankFindingProvider(),
+        ))
+
+    assert error.value.code == "vision_output_invalid"
+    assert str(error.value.__cause__) == reason
 
 
 def test_sandboxed_image_validator_normalizes_image_without_running_ocr() -> None:

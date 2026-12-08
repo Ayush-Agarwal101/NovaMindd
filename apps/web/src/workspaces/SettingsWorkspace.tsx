@@ -7,6 +7,8 @@ import type {
   PipelineId,
   PlatformModels,
   PlatformStatus,
+  ResourceSettings,
+  RuntimeSnapshot,
   DiagnosticsSettings,
   WorkspaceId,
 } from "../types/api";
@@ -50,14 +52,18 @@ export function SettingsWorkspace({
   status,
   networkConnection,
   internetState,
+  runtimeSnapshot,
   onRefresh,
+  onRefreshRuntime,
   onNavigate,
 }: {
   inventory: PlatformModels | null;
   status: PlatformStatus | null;
   networkConnection: NetworkLinkState;
   internetState: InternetAvailability;
+  runtimeSnapshot: RuntimeSnapshot | null;
   onRefresh: () => Promise<void>;
+  onRefreshRuntime: () => void;
   onNavigate: (workspace: WorkspaceId) => void;
 }) {
   const [pipeline, setPipeline] = useState<PipelineId>("document");
@@ -71,6 +77,10 @@ export function SettingsWorkspace({
   const [diagnosticsBusy, setDiagnosticsBusy] = useState(false);
   const [diagnosticsError, setDiagnosticsError] = useState("");
   const [diagnosticsMessage, setDiagnosticsMessage] = useState("");
+  const [resourceSettings, setResourceSettings] = useState<ResourceSettings | null>(null);
+  const [resourceBusy, setResourceBusy] = useState(false);
+  const [resourceError, setResourceError] = useState("");
+  const [resourceMessage, setResourceMessage] = useState("");
 
   useEffect(() => {
     let active = true;
@@ -81,6 +91,16 @@ export function SettingsWorkspace({
       setDiagnosticsRetention(settings.retention_hours);
     }).catch((cause) => {
       if (active) setDiagnosticsError(cause instanceof Error ? cause.message : "Diagnostics settings are unavailable.");
+    });
+    return () => { active = false; };
+  }, []);
+
+  useEffect(() => {
+    let active = true;
+    void api.resourceSettings().then((settings) => {
+      if (active) setResourceSettings(settings);
+    }).catch((cause) => {
+      if (active) setResourceError(cause instanceof Error ? cause.message : "Resource settings are unavailable.");
     });
     return () => { active = false; };
   }, []);
@@ -126,6 +146,23 @@ export function SettingsWorkspace({
     }
   }
 
+  async function saveResourceSettings() {
+    if (!resourceSettings) return;
+    setResourceBusy(true);
+    setResourceError("");
+    setResourceMessage("");
+    try {
+      const updated = await api.updateResourceSettings(resourceSettings);
+      setResourceSettings(updated);
+      onRefreshRuntime();
+      setResourceMessage("Inference resource settings saved.");
+    } catch (cause) {
+      setResourceError(cause instanceof Error ? cause.message : "Resource settings could not be saved.");
+    } finally {
+      setResourceBusy(false);
+    }
+  }
+
   async function downloadDiagnostics() {
     setDiagnosticsBusy(true);
     setDiagnosticsError("");
@@ -164,6 +201,7 @@ export function SettingsWorkspace({
     { id: "set-general", label: "General" },
     { id: "set-appearance", label: "Appearance" },
     { id: "set-models", label: "Models & Defaults" },
+    { id: "set-resources", label: "Inference Resources" },
     { id: "set-network", label: "Network & Privacy" },
     { id: "set-diagnostics", label: "Diagnostics" },
     { id: "set-execution", label: "Execution Environment" },
@@ -341,6 +379,109 @@ export function SettingsWorkspace({
           Only registered &amp; approved models installed in Ollama that match the pipeline
           capability are eligible. Estimated VRAM values are admission estimates, not live
           free-memory telemetry.
+        </p>
+      </section>
+
+      {/* Model Resource Budget */}
+      <section id="set-resources" className="panel-section settings-block">
+        <div className="section-head">
+          <div>
+            <span className="eyebrow-label">Inference Resources</span>
+            <h3>GPU budget and host reserve</h3>
+          </div>
+          <span className={`badge ${runtimeSnapshot?.resources.gpu_status === "available" ? "badge-success" : "badge-neutral"}`}>
+            {runtimeSnapshot?.resources.gpu_status === "available" ? "Live GPU telemetry" : "GPU telemetry unavailable"}
+          </span>
+        </div>
+        <p className="field-hint">
+          Automatic mode refreshes detected GPU capacity before model admission. The reserve is withheld from SovereignAI&apos;s admission budget. Ollama chooses GPU and CPU layer placement; it may still reject a model if its runtime allocation fails.
+        </p>
+        {resourceSettings ? (
+          <div className="settings-default-form">
+            <label className="field">
+              <span className="field-label">Budget mode</span>
+              <select
+                className="select"
+                value={resourceSettings.mode}
+                disabled={resourceBusy}
+                onChange={(event) => setResourceSettings({
+                  ...resourceSettings,
+                  mode: event.target.value as ResourceSettings["mode"],
+                })}
+              >
+                <option value="automatic">Automatic</option>
+                <option value="manual">Manual</option>
+              </select>
+            </label>
+            <label className="field">
+              <span className="field-label">Manual usable budget (MiB)</span>
+              <input
+                className="input"
+                type="number"
+                min={512}
+                max={131072}
+                step={256}
+                value={resourceSettings.manual_vram_budget_mib}
+                disabled={resourceBusy || resourceSettings.mode !== "manual"}
+                onChange={(event) => setResourceSettings({
+                  ...resourceSettings,
+                  manual_vram_budget_mib: Number(event.target.value),
+                })}
+              />
+            </label>
+            <label className="field">
+              <span className="field-label">VRAM reserve (MiB)</span>
+              <input
+                className="input"
+                type="number"
+                min={0}
+                max={65536}
+                step={256}
+                value={resourceSettings.vram_reserve_mib}
+                disabled={resourceBusy}
+                onChange={(event) => setResourceSettings({
+                  ...resourceSettings,
+                  vram_reserve_mib: Number(event.target.value),
+                })}
+              />
+            </label>
+            <button
+              type="button"
+              className="btn btn-primary"
+              disabled={resourceBusy}
+              onClick={() => void saveResourceSettings()}
+            >
+              {resourceBusy ? "Saving…" : "Save Resource Settings"}
+            </button>
+          </div>
+        ) : <p className="field-hint">Loading saved resource settings…</p>}
+        {resourceError && <div className="notice-banner notice-danger" role="alert"><IconAlert size={14} /><span>{resourceError}</span></div>}
+        {resourceMessage && <div className="notice-banner notice-success" role="status">{resourceMessage}</div>}
+        <div className="status-rows">
+          <div className="status-row-item">
+            <div>
+              <strong>Detected GPU</strong>
+              <p>{runtimeSnapshot?.resources.gpu_name ?? "Unavailable"} · total {runtimeSnapshot?.resources.gpu_total_mib?.toLocaleString() ?? "unknown"} MiB · currently free {runtimeSnapshot?.resources.gpu_free_mib?.toLocaleString() ?? "unknown"} MiB</p>
+            </div>
+            <span className="badge badge-neutral">Point-in-time</span>
+          </div>
+          <div className="status-row-item">
+            <div>
+              <strong>Effective SovereignAI budget</strong>
+              <p>{runtimeSnapshot?.resources.effective_budget_mib?.toLocaleString() ?? "Unavailable"} MiB · {runtimeSnapshot?.resources.mode ?? resourceSettings?.mode ?? "unknown"} · reserve {runtimeSnapshot?.resources.reserve_mib?.toLocaleString() ?? resourceSettings?.vram_reserve_mib.toLocaleString() ?? "unknown"} MiB</p>
+            </div>
+            <span className="badge badge-neutral">Admission budget</span>
+          </div>
+          <div className="status-row-item">
+            <div>
+              <strong>Host memory</strong>
+              <p>{runtimeSnapshot?.resources.ram_available_mib?.toLocaleString() ?? "unknown"} MiB available of {runtimeSnapshot?.resources.ram_total_mib?.toLocaleString() ?? "unknown"} MiB total · {runtimeSnapshot?.resources.ram_status ?? "not checked"}</p>
+            </div>
+            <span className="badge badge-neutral">Live when available</span>
+          </div>
+        </div>
+        <p className="field-hint">
+          Ollama&apos;s `/api/ps` reports VRAM use per model but not the CPU/GPU layer split. This page does not infer CPU allocation from model file size. Admission telemetry is refreshed for each model selection and periodically for display.
         </p>
       </section>
 

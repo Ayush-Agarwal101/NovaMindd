@@ -10,11 +10,13 @@ import type {
   DiagnosticsSettings,
   DeleteApproval,
   DocumentInfo,
+  EmbeddingVerification,
   PipelineId,
   PlatformModels,
   PlatformStatus,
   ProposedPlan,
   RuntimeSnapshot,
+  ResourceSettings,
   VisionBatchResult,
   VisionTaskKind,
   WorkflowRunResult,
@@ -53,7 +55,23 @@ export const api = {
 
   runtime: () => request<RuntimeSnapshot>("/api/platform/runtime"),
 
+  resourceSettings: () => request<ResourceSettings>("/api/platform/resource-settings"),
+
+  updateResourceSettings: (settings: ResourceSettings) =>
+    request<ResourceSettings>("/api/platform/resource-settings", {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(settings),
+    }),
+
   platformModels: () => request<PlatformModels>("/api/platform/models"),
+
+  verifyEmbeddingModel: (modelId: string) =>
+    request<EmbeddingVerification>("/api/platform/models/verify", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ model_id: modelId }),
+    }),
 
   platformStatus: () => request<PlatformStatus>("/api/platform/status"),
 

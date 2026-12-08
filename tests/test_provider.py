@@ -77,7 +77,9 @@ def test_ollama_embedding_adapter_posts_local_batch_and_returns_vectors() -> Non
         "qwen2.5:3b",
         transport=httpx.MockTransport(respond),
     )
-    vectors = asyncio.run(provider.embed(["chunk one", "chunk two"]))
+    vectors = asyncio.run(
+        provider.embed(["chunk one", "chunk two"], model="qwen3-embedding:0.6b")
+    )
 
     assert vectors == [[0.1, 0.2], [0.3, 0.4]]
     assert calls[0].url.path == "/api/embed"
@@ -134,6 +136,8 @@ def test_ollama_vision_adapter_posts_normalized_image_as_local_base64() -> None:
     assert payload["messages"][0]["images"] == [base64.b64encode(image).decode("ascii")]
     assert payload["model"] == "qwen3-vl:2b-instruct-q4_K_M"
     assert payload["options"] == {"temperature": 0, "num_ctx": 8192}
+    assert calls[0].extensions["timeout"]["read"] == 120
+    assert calls[0].extensions["timeout"]["connect"] == 120
     assert "images" not in payload["messages"][0].get("content", "")
 
 
@@ -174,10 +178,43 @@ def test_ollama_vision_adapter_posts_all_images_in_one_chat_message() -> None:
         "num_ctx": 8192,
         "num_predict": 4096,
     }
+    assert calls[0].extensions["timeout"]["read"] == 240
+    assert calls[0].extensions["timeout"]["connect"] == 120
     assert provider.last_metrics is not None
     assert provider.last_metrics.done_reason == "length"
     assert provider.last_metrics.prompt_tokens == 6452
     assert provider.last_metrics.generated_tokens == 1740
+
+
+def test_joint_vision_adapter_uses_selected_safe_context_without_raising_output_cap() -> None:
+    requests: list[httpx.Request] = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        return httpx.Response(
+            200,
+            json={"message": {"content": "{}"}, "done": True, "done_reason": "stop"},
+        )
+
+    provider = OllamaProvider(
+        "http://127.0.0.1:11434",
+        "qwen3-vl:2b-instruct-q4_K_M",
+        transport=httpx.MockTransport(respond),
+    )
+    asyncio.run(provider.generate_vision_for_model(
+        "qwen3-vl:2b-instruct-q4_K_M",
+        "concise question",
+        {"type": "object"},
+        (b"one", b"two"),
+        num_ctx=12288,
+    ))
+
+    payload = __import__("json").loads(requests[0].content)
+    assert payload["options"] == {
+        "temperature": 0,
+        "num_ctx": 12288,
+        "num_predict": 4096,
+    }
 
 
 @pytest.mark.parametrize(
@@ -236,6 +273,8 @@ def test_ollama_timeout_is_typed_and_never_retries_another_provider() -> None:
     with pytest.raises(ProviderError) as exc_info:
         asyncio.run(provider.generate("prompt", {"type": "object"}))
     assert exc_info.value.code == "inference_timeout"
+    assert exc_info.value.diagnostics is not None
+    assert exc_info.value.diagnostics["elapsed_ms"] >= 0
     assert calls == 1
     assert provider.last_metrics is None
 
@@ -292,3 +331,27 @@ def test_ollama_model_removal_uses_documented_delete_endpoint_and_model_field() 
     assert calls[0].method == "DELETE"
     assert calls[0].url.path == "/api/delete"
     assert __import__("json").loads(calls[0].content) == {"model": "qwen2.5:3b"}
+
+
+def test_ollama_residency_keeps_unknown_vram_distinct_from_zero() -> None:
+    provider = OllamaProvider(
+        "http://127.0.0.1:11434",
+        "qwen2.5:3b",
+        transport=httpx.MockTransport(
+            lambda _request: httpx.Response(
+                200,
+                json={
+                    "models": [
+                        {"name": "cpu-resident"},
+                        {"name": "zero-vram-resident", "size_vram": 0},
+                    ]
+                },
+            )
+        ),
+    )
+
+    assert asyncio.run(provider.list_runtime_models()) == {
+        "cpu-resident": None,
+        "zero-vram-resident": 0,
+    }
+    assert asyncio.run(provider.list_resident_models()) == {"zero-vram-resident": 0}

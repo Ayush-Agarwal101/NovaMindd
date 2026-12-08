@@ -113,7 +113,7 @@ export function RuntimeMonitor({
                       <span className="runtime-vram mono">
                         {model.vram_mib === null
                           ? "VRAM not reported"
-                          : `${model.vram_mib.toLocaleString()} MiB reported`}
+                          : `${model.vram_mib.toLocaleString()} MiB VRAM reported · CPU split not exposed by Ollama API`}
                       </span>
                     </li>
                   ))}

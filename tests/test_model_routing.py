@@ -8,8 +8,11 @@ import pytest
 from apps.api.sovereign_api.config import Settings
 from apps.api.sovereign_api.main import create_app
 from core.inference import routing as routing_module
-from core.inference.provider import ProviderError
+from core.inference.provider import OllamaProvider, ProviderError
+from core.inference.resources import ResourceBudget
 from core.inference.routing import (
+    EMBEDDING_CAPABILITY,
+    EMBEDDING_MODEL_ID,
     VISION_MODEL_ID,
     LatencyTier,
     ModelManifest,
@@ -62,6 +65,19 @@ def test_capability_matching_requires_every_capability() -> None:
         RuntimeSnapshot(frozenset({"text", "multi"}), {}, 2000),
     )
     assert selected.model_id == "multi"
+
+
+def test_embedding_model_is_registered_as_embedding_not_generation() -> None:
+    registry = ModelRegistry()
+    embedding = next(item for item in registry.entries() if item.model_id == EMBEDDING_MODEL_ID)
+
+    assert embedding.capabilities == frozenset({EMBEDDING_CAPABILITY})
+    with pytest.raises(ProviderError, match="No installed local model"):
+        select_model(
+            analyze_task("Summarize this document"),
+            registry,
+            RuntimeSnapshot(frozenset({EMBEDDING_MODEL_ID}), {}, 6141),
+        )
 
 
 def test_registry_rejects_duplicate_and_malformed_manifests() -> None:
@@ -329,6 +345,7 @@ def test_document_api_exposes_resource_rejection_diagnostics(tmp_path) -> None:
 
     router = ModelRouter(
         OverBudgetProvider(),
+        vram_budget_mib=6141,
         default_model_ids={"document": "qwen2.5:3b"},
     )
     app = create_app(
@@ -357,9 +374,9 @@ def test_document_api_exposes_resource_rejection_diagnostics(tmp_path) -> None:
     assert response.json()["error"]["code"] == "no_eligible_model"
     assert response.json()["error"]["diagnostics"]["resource_limit"] >= 1
     trace = response.json()["error"]["inference_trace"]
-    assert len(trace) == 1
-    assert trace[0]["selected_by_router"] is False
-    assert trace[0]["used_for_inference"] is False
+    assert len(trace) == 2
+    assert all(item["selected_by_router"] is False for item in trace)
+    assert all(item["used_for_inference"] is False for item in trace)
 
 
 def test_document_api_returns_and_audits_actual_inference_trace(tmp_path) -> None:
@@ -392,10 +409,10 @@ def test_document_api_returns_and_audits_actual_inference_trace(tmp_path) -> Non
 
     assert response.status_code == 200
     trace = response.json()["model_trace"]
-    assert len(trace) == 1
-    assert trace[0]["pipeline"] == "document"
-    assert trace[0]["model_id"] == "qwen2.5:3b"
-    assert trace[0]["used_for_inference"] is True
+    assert len(trace) == 2
+    assert all(item["pipeline"] == "document" for item in trace)
+    assert all(item["model_id"] == "qwen2.5:3b" for item in trace)
+    assert all(item["used_for_inference"] is True for item in trace)
     events = [
         json.loads(line)
         for line in (settings.data_dir / "audit" / "events.jsonl").read_text().splitlines()
@@ -403,6 +420,7 @@ def test_document_api_returns_and_audits_actual_inference_trace(tmp_path) -> Non
     inference = next(event for event in events if event["action"] == "inference.document")
     assert inference["model_id"] == "qwen2.5:3b"
     assert inference["inference_started_at"]
+    assert sum(event["action"] == "inference.document" for event in events) == 2
     assert inference["inference_completed_at"]
     assert inference["model_used"] is True
 
@@ -448,11 +466,95 @@ def test_vision_router_requires_installed_compatible_model_and_respects_residenc
     resident_text_provider = ManagedProvider({"qwen2.5:3b", VISION_MODEL_ID}, {"qwen2.5:3b": 2200})
     with pytest.raises(ProviderError) as over_budget:
         asyncio.run(
-            ModelRouter(resident_text_provider).generate_vision(
+            ModelRouter(resident_text_provider, vram_budget_mib=6141).generate_vision(
                 "Describe this image", {"type": "object"}, b"normalized-png"
             )
         )
     assert over_budget.value.code == "no_eligible_model"
+
+
+def test_vision_inference_uses_fresh_resource_budget_and_allows_safe_partial_offload() -> None:
+    class PartialOffloadProvider(ManagedProvider):
+        async def generate_vision_for_model(self, model, prompt, response_schema, image_bytes):
+            self.generated_model = model
+            return "vision-ok"
+
+    observed = 0
+
+    async def resources() -> ResourceBudget:
+        nonlocal observed
+        observed += 1
+        return ResourceBudget(
+            mode="automatic",
+            reserve_mib=1024,
+            configured_budget_mib=None,
+            effective_budget_mib=5120,
+            available_vram_mib=768,
+            gpu_name="NVIDIA RTX 4050 Laptop GPU",
+            gpu_total_mib=6144,
+            gpu_free_mib=768,
+            gpu_status="available",
+            ram_total_mib=16384,
+            ram_available_mib=10000,
+            ram_status="available",
+        )
+
+    provider = PartialOffloadProvider({VISION_MODEL_ID}, {})
+    router = ModelRouter(provider, resource_budget_provider=resources)
+    output, model_id = asyncio.run(
+        router.generate_vision("Interpret this image", {"type": "object"}, b"image")
+    )
+
+    assert (output, model_id) == ("vision-ok", VISION_MODEL_ID)
+    assert observed == 1
+    assert provider.generated_model == VISION_MODEL_ID
+
+
+def test_router_passes_resource_selected_context_to_joint_ollama_vision() -> None:
+    class ContextCaptureOllama(OllamaProvider):
+        def __init__(self) -> None:
+            super().__init__("http://127.0.0.1:11434", VISION_MODEL_ID)
+            self.num_ctx: int | None = None
+
+        async def list_installed_models(self) -> set[str]:
+            return {VISION_MODEL_ID}
+
+        async def list_resident_models(self) -> dict[str, int]:
+            return {}
+
+        async def list_runtime_models(self) -> dict[str, int | None]:
+            return {}
+
+        async def generate_vision_for_model(
+            self, model, prompt, response_schema, image_bytes, *, num_ctx=None
+        ) -> str:
+            self.num_ctx = num_ctx
+            return "vision-ok"
+
+    async def resources() -> ResourceBudget:
+        return ResourceBudget(
+            mode="automatic",
+            reserve_mib=1024,
+            configured_budget_mib=None,
+            effective_budget_mib=6144,
+            available_vram_mib=6144,
+            gpu_name="NVIDIA test GPU",
+            gpu_total_mib=7168,
+            gpu_free_mib=6144,
+            gpu_status="available",
+            ram_total_mib=32768,
+            ram_available_mib=16000,
+            ram_status="available",
+        )
+
+    provider = ContextCaptureOllama()
+    router = ModelRouter(provider, resource_budget_provider=resources)
+    output, model_id = asyncio.run(
+        router.generate_vision("Compare two images", {"type": "object"}, (b"one", b"two"))
+    )
+
+    assert (output, model_id) == ("vision-ok", VISION_MODEL_ID)
+    assert provider.num_ctx == 16384
 
 
 def test_router_reclaims_idle_residency_then_loads_the_eligible_model() -> None:
@@ -483,6 +585,7 @@ def test_router_reclaims_idle_residency_then_loads_the_eligible_model() -> None:
     provider = ReclaimableProvider()
     router = ModelRouter(
         provider,
+        vram_budget_mib=6141,
         default_model_ids={"vision": VISION_MODEL_ID},
     )
     result = asyncio.run(
@@ -520,7 +623,9 @@ def test_router_never_reclaims_a_model_with_an_active_inference() -> None:
             return "unexpected"
 
     provider = ReclaimableProvider()
-    router = ModelRouter(provider, default_model_ids={"vision": VISION_MODEL_ID})
+    router = ModelRouter(
+        provider, vram_budget_mib=6141, default_model_ids={"vision": VISION_MODEL_ID}
+    )
     routing_module._begin_runtime_inference(
         "active-document-call", "document", "document-request", "qwen2.5:3b"
     )

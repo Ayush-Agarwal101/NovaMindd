@@ -859,6 +859,7 @@ def test_unified_document_vision_reasoning_reports_vision_eligibility_failure(
     monkeypatch.setattr(routing, "select_model", record_eligibility)
     router = ModelRouter(
         ManagedProvider(),
+        vram_budget_mib=6141,
         default_model_ids=PlatformSettings().default_models,
     )
     plan = build_workflow_template(

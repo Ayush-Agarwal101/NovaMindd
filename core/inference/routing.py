@@ -8,7 +8,7 @@ import logging
 import re
 import threading
 import time
-from collections.abc import Sequence
+from collections.abc import Awaitable, Callable, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -18,6 +18,7 @@ from typing import Iterator, Literal, Protocol
 from pydantic import BaseModel, ConfigDict, Field
 
 from core.inference.provider import OllamaProvider, ProviderError
+from core.inference.resources import ResourceBudget
 
 
 class TaskCategory(StrEnum):
@@ -29,6 +30,8 @@ class TaskCategory(StrEnum):
 
 VISION_MODEL_ID = "qwen3-vl:2b-instruct-q4_K_M"
 CODING_MODEL_ID = "qwen2.5-coder:7b"
+EMBEDDING_MODEL_ID = "qwen3-embedding:0.6b"
+EMBEDDING_CAPABILITY = "embedding"
 
 
 class LatencyTier(IntEnum):
@@ -90,6 +93,7 @@ class ModelManifest:
     local: bool = True
     enabled: bool = True
     fallback_priority: int = 100
+    estimated_ram_mib: int | None = None
 
     def __post_init__(self) -> None:
         if (
@@ -98,7 +102,12 @@ class ModelManifest:
             or any(ord(char) < 32 for char in self.model_id)
         ):
             raise ValueError("Model manifest identifier is invalid")
-        if not self.capabilities or self.estimated_vram_mib < 0 or self.fallback_priority < 0:
+        if (
+            not self.capabilities
+            or self.estimated_vram_mib < 0
+            or self.fallback_priority < 0
+            or (self.estimated_ram_mib is not None and self.estimated_ram_mib < 0)
+        ):
             raise ValueError("Model manifest capabilities and resource metadata are invalid")
 
 
@@ -116,6 +125,7 @@ class ModelRegistry:
                         {TaskCategory.DOCUMENT.value, TaskCategory.REASONING.value}
                     ),
                     estimated_vram_mib=2400,
+                    estimated_ram_mib=4096,
                     latency_tier=LatencyTier.INTERACTIVE,
                     fallback_priority=0,
                 ),
@@ -128,10 +138,12 @@ class ModelRegistry:
                             TaskCategory.DOCUMENT.value,
                         }
                     ),
-                    # Conservative estimate including vision runtime/KV headroom, not a
-                    # measured model footprint. This intentionally prevents fitting beside
-                    # a resident Qwen 2.5 3B model on a 6 GiB budget.
+                    # Conservative 8K-context estimate including weights, KV cache, and
+                    # four-image vision workspace. This is not a measured model footprint.
                     estimated_vram_mib=4096,
+                    # The CPU/RAM estimate covers model weights plus baseline cache and
+                    # bounded image workspace; context growth adds KV delta separately.
+                    estimated_ram_mib=6144,
                     latency_tier=LatencyTier.STANDARD,
                     fallback_priority=10,
                 ),
@@ -139,7 +151,16 @@ class ModelRegistry:
                     model_id=CODING_MODEL_ID,
                     capabilities=frozenset({TaskCategory.CODING.value}),
                     estimated_vram_mib=2400,
+                    estimated_ram_mib=6144,
                     latency_tier=LatencyTier.INTERACTIVE,
+                    fallback_priority=0,
+                ),
+                ModelManifest(
+                    model_id=EMBEDDING_MODEL_ID,
+                    capabilities=frozenset({EMBEDDING_CAPABILITY}),
+                    estimated_vram_mib=768,
+                    estimated_ram_mib=1536,
+                    latency_tier=LatencyTier.BATCH,
                     fallback_priority=0,
                 ),
             )
@@ -155,9 +176,62 @@ class ModelRegistry:
 @dataclass(frozen=True, slots=True)
 class RuntimeSnapshot:
     installed_models: frozenset[str]
-    resident_vram_mib: dict[str, int]
-    vram_budget_mib: int
+    resident_vram_mib: dict[str, int | None]
+    vram_budget_mib: int | None
     permitted_model_ids: frozenset[str] | None = None
+    available_vram_mib: int | None = None
+    available_ram_mib: int | None = None
+    ram_reserve_mib: int = 2048
+    resource_telemetry: bool = False
+
+
+def joint_vision_context_size(
+    runtime: RuntimeSnapshot, manifest: ModelManifest, image_count: int
+) -> int:
+    """Choose a larger joint-Vision context only when measured headroom covers its KV delta."""
+    base_context = 8192
+    if not runtime.resource_telemetry or not 2 <= image_count <= 4:
+        return base_context
+
+    # Qwen3-VL-2B: 28 layers × K/V × 8 heads × 128 dimensions × fp16.
+    # This is an incremental KV-cache estimate above the model's existing 8K admission estimate.
+    kv_bytes_per_token = 28 * 2 * 8 * 128 * 2
+    resident_ids = frozenset(runtime.resident_vram_mib)
+    resident_known = all(value is not None for value in runtime.resident_vram_mib.values())
+    resident_vram = (
+        sum(value for value in runtime.resident_vram_mib.values() if value is not None)
+        if resident_known
+        else None
+    )
+    model_resident = manifest.model_id in resident_ids
+    max_context = base_context
+    for context in (10_240, 12_288, 14_336, 16_384):
+        kv_delta_mib = (
+            (context - base_context) * kv_bytes_per_token + (1024 * 1024 - 1)
+        ) // (1024 * 1024)
+        gpu_fits = False
+        if (
+            resident_vram is not None
+            and runtime.vram_budget_mib is not None
+            and runtime.available_vram_mib is not None
+        ):
+            additional_vram = kv_delta_mib + (
+                0 if model_resident else manifest.estimated_vram_mib
+            )
+            gpu_fits = (
+                resident_vram + additional_vram <= runtime.vram_budget_mib
+                and additional_vram <= runtime.available_vram_mib
+            )
+        estimated_ram = manifest.estimated_ram_mib or manifest.estimated_vram_mib
+        additional_ram = kv_delta_mib + (0 if model_resident else estimated_ram)
+        ram_fits = (
+            runtime.available_ram_mib is not None
+            and runtime.available_ram_mib
+            >= additional_ram + runtime.ram_reserve_mib
+        )
+        if gpu_fits or ram_fits:
+            max_context = context
+    return max_context
 
 
 class ModelInferenceTrace(BaseModel):
@@ -305,7 +379,13 @@ def select_model(
         "not_permitted": 0,
         "resource_limit": 0,
     }
-    resident_total = sum(runtime.resident_vram_mib.values())
+    resident_ids = frozenset(runtime.resident_vram_mib)
+    resident_values_known = all(value is not None for value in runtime.resident_vram_mib.values())
+    resident_total = (
+        sum(value for value in runtime.resident_vram_mib.values() if value is not None)
+        if resident_values_known
+        else None
+    )
     for manifest in registry.entries():
         if not manifest.enabled or (analysis.local_only and not manifest.local):
             rejected["manifest_disabled_or_nonlocal"] += 1
@@ -325,11 +405,49 @@ def select_model(
         ):
             rejected["not_permitted"] += 1
             continue
-        if manifest.model_id in runtime.resident_vram_mib:
-            needed = resident_total
-        else:
-            needed = resident_total + manifest.estimated_vram_mib
-        if needed > runtime.vram_budget_mib:
+        resident_target_vram = runtime.resident_vram_mib.get(manifest.model_id)
+        additional_vram = (
+            max(0, manifest.estimated_vram_mib - resident_target_vram)
+            if resident_target_vram is not None
+            else manifest.estimated_vram_mib
+        )
+        needed = resident_total + additional_vram if resident_total is not None else None
+        if runtime.resource_telemetry:
+            gpu_limit = runtime.vram_budget_mib
+            available_gpu = runtime.available_vram_mib
+            if (
+                gpu_limit is None
+                or available_gpu is None
+                or resident_total is None
+                or needed is None
+            ):
+                vram_fits = False
+            else:
+                vram_fits = (
+                    needed <= gpu_limit
+                    and additional_vram <= available_gpu
+                )
+            estimated_ram = manifest.estimated_ram_mib or manifest.estimated_vram_mib
+            extra_ram = (
+                max(512, estimated_ram // 4)
+                if manifest.model_id in resident_ids
+                else estimated_ram
+            )
+            ram_fits = (
+                runtime.available_ram_mib is not None
+                and runtime.available_ram_mib >= extra_ram + runtime.ram_reserve_mib
+            )
+            ram_headroom = (
+                runtime.available_ram_mib is None
+                or runtime.available_ram_mib >= runtime.ram_reserve_mib + 512
+            )
+            if not ram_headroom or (not vram_fits and not ram_fits):
+                rejected["resource_limit"] += 1
+                continue
+        elif (
+            runtime.vram_budget_mib is not None
+            and (needed is None or needed > runtime.vram_budget_mib)
+        ):
             rejected["resource_limit"] += 1
             continue
         eligible.append(manifest)
@@ -359,6 +477,8 @@ class _ManagedOllama(Protocol):
 
     async def list_resident_models(self) -> dict[str, int]: ...
 
+    async def list_runtime_models(self) -> dict[str, int | None]: ...
+
     async def generate_for_model(
         self, model: str, prompt: str, response_schema: dict[str, object]
     ) -> str: ...
@@ -380,9 +500,10 @@ class ModelRouter:
         provider: _ManagedOllama,
         *,
         registry: ModelRegistry | None = None,
-        vram_budget_mib: int = 6141,
+        vram_budget_mib: int | None = None,
         permitted_model_ids: frozenset[str] | None = None,
         default_model_ids: dict[str, str | None] | None = None,
+        resource_budget_provider: Callable[[], Awaitable[ResourceBudget]] | None = None,
     ) -> None:
         self.provider = provider
         self.model = provider.model
@@ -390,6 +511,32 @@ class ModelRouter:
         self.vram_budget_mib = vram_budget_mib
         self.permitted_model_ids = permitted_model_ids
         self.default_model_ids = default_model_ids or {}
+        self.resource_budget_provider = resource_budget_provider
+
+    async def _read_residency(self) -> dict[str, int | None]:
+        list_runtime = getattr(self.provider, "list_runtime_models", None)
+        if callable(list_runtime):
+            return await list_runtime()
+        return await self.provider.list_resident_models()
+
+    async def _runtime_snapshot(
+        self,
+        installed: frozenset[str],
+        resident: dict[str, int | None],
+        permitted: frozenset[str] | None,
+    ) -> RuntimeSnapshot:
+        if self.resource_budget_provider is None:
+            return RuntimeSnapshot(installed, resident, self.vram_budget_mib, permitted)
+        budget = await self.resource_budget_provider()
+        return RuntimeSnapshot(
+            installed,
+            resident,
+            budget.effective_budget_mib,
+            permitted,
+            available_vram_mib=budget.available_vram_mib,
+            available_ram_mib=budget.ram_available_mib,
+            resource_telemetry=True,
+        )
 
     async def generate(self, prompt: str, response_schema: dict[str, object]) -> str:
         analysis = analyze_task(prompt, response_schema)
@@ -474,7 +621,8 @@ class ModelRouter:
         trace_pipeline = pipeline
         request_id = binding.request_id if binding else None
         selected: ModelManifest | None = None
-        resident: dict[str, int] | None = None
+        resident: dict[str, int | None] | None = None
+        runtime: RuntimeSnapshot | None = None
         resident_checked_at: datetime | None = None
         inference_started_at: datetime | None = None
         inference_completed_at: datetime | None = None
@@ -489,15 +637,13 @@ class ModelRouter:
                     f"No default model is configured for {pipeline}.",
                 )
             installed = await self.provider.list_installed_models()
-            resident = await self.provider.list_resident_models()
+            resident = await self._read_residency()
             resident_checked_at = datetime.now(UTC)
             installed_models = frozenset(installed)
             permitted = (
                 frozenset({configured_default}) if configured_default else self.permitted_model_ids
             )
-            runtime = RuntimeSnapshot(
-                installed_models, resident, self.vram_budget_mib, permitted
-            )
+            runtime = await self._runtime_snapshot(installed_models, resident, permitted)
             try:
                 selected = select_model(analysis, self.registry, runtime)
             except ProviderError as admission_error:
@@ -514,21 +660,23 @@ class ModelRouter:
                     admission_error,
                 )
                 resident_checked_at = datetime.now(UTC)
+                runtime = await self._runtime_snapshot(installed_models, resident, permitted)
                 if selected.model_id not in resident:
                     load_model = getattr(self.provider, "load_model", None)
                     unload_model = getattr(self.provider, "unload_model", None)
                     if not callable(load_model) or not callable(unload_model):
                         raise admission_error
                     await load_model(selected.model_id)
-                    resident = await self.provider.list_resident_models()
+                    resident = await self._read_residency()
                     resident_checked_at = datetime.now(UTC)
+                    runtime = await self._runtime_snapshot(
+                        installed_models, resident, permitted
+                    )
                     try:
                         selected = select_model(
                             analysis,
                             self.registry,
-                            RuntimeSnapshot(
-                                installed_models, resident, self.vram_budget_mib, permitted
-                            ),
+                            runtime,
                         )
                     except ProviderError:
                         # The explicit load must not leave an over-budget model resident.
@@ -574,6 +722,31 @@ class ModelRouter:
                     )
 
                 async def invoke() -> str:
+                    if (
+                        isinstance(self.provider, OllamaProvider)
+                        and not isinstance(image_bytes, bytes)
+                        and len(image_bytes) > 1
+                    ):
+                        context_size = joint_vision_context_size(
+                            runtime or RuntimeSnapshot(installed_models, resident or {}, None),
+                            selected,
+                            len(image_bytes),
+                        )
+                        logger.info(
+                            "Joint Vision resource context request_id=%s model_id=%s "
+                            "image_count=%d num_ctx=%d num_predict=4096",
+                            request_id or "unknown",
+                            selected.model_id,
+                            len(image_bytes),
+                            context_size,
+                        )
+                        return await generate_vision(
+                            selected.model_id,
+                            prompt,
+                            response_schema,
+                            image_bytes,
+                            num_ctx=context_size,
+                        )
                     return await generate_vision(
                         selected.model_id, prompt, response_schema, image_bytes
                     )
@@ -620,11 +793,11 @@ class ModelRouter:
             duration_ms = max(0, round((time.perf_counter() - started_clock) * 1000))
             if activity_key is not None:
                 _finish_runtime_inference(activity_key)
-            resident_after: dict[str, int] | None = None
+            resident_after: dict[str, int | None] | None = None
             resident_after_checked_at: datetime | None = None
             if binding is not None:
                 try:
-                    resident_after = await self.provider.list_resident_models()
+                    resident_after = await self._read_residency()
                     resident_after_checked_at = datetime.now(UTC)
                 except Exception:
                     resident_after = None
@@ -650,10 +823,10 @@ class ModelRouter:
         self,
         analysis: TaskAnalysis,
         installed_models: frozenset[str],
-        resident: dict[str, int],
+        resident: dict[str, int | None],
         permitted: frozenset[str] | None,
         admission_error: ProviderError,
-    ) -> tuple[ModelManifest, dict[str, int]]:
+    ) -> tuple[ModelManifest, dict[str, int | None]]:
         """Free only idle resident models, rechecking the original budget each time."""
         unload_model = getattr(self.provider, "unload_model", None)
         if not callable(unload_model):
@@ -662,10 +835,23 @@ class ModelRouter:
         estimated_headroom = max(
             (manifest.estimated_vram_mib for manifest in self.registry.entries()), default=0
         )
+        resident_total = sum(
+            value
+            if value is not None
+            else next(
+                (
+                    manifest.estimated_vram_mib
+                    for manifest in self.registry.entries()
+                    if manifest.model_id == model_id
+                ),
+                estimated_headroom,
+            )
+            for model_id, value in resident.items()
+        )
         relaxed_runtime = RuntimeSnapshot(
             installed_models,
             resident,
-            max(self.vram_budget_mib, sum(resident.values()) + estimated_headroom),
+            max(self.vram_budget_mib or 0, resident_total + estimated_headroom),
             permitted,
         )
         try:
@@ -687,12 +873,12 @@ class ModelRouter:
         unloadable.sort(key=lambda model_id: (model_id == otherwise_eligible.model_id, model_id))
         for model_id in unloadable:
             await unload_model(model_id)
-            resident = await self.provider.list_resident_models()
+            resident = await self._read_residency()
             try:
                 selected = select_model(
                     analysis,
                     self.registry,
-                    RuntimeSnapshot(installed_models, resident, self.vram_budget_mib, permitted),
+                    await self._runtime_snapshot(installed_models, resident, permitted),
                 )
             except ProviderError as retry_error:
                 if (
@@ -711,9 +897,9 @@ class ModelRouter:
         pipeline: Literal["document", "vision", "reasoning", "coding"],
         request_id: str | None,
         selected: ModelManifest | None,
-        resident_before: dict[str, int] | None,
+        resident_before: dict[str, int | None] | None,
         residency_checked_before_at: datetime | None,
-        resident_after: dict[str, int] | None,
+        resident_after: dict[str, int | None] | None,
         residency_checked_after_at: datetime | None,
         inference_started_at: datetime | None,
         inference_completed_at: datetime | None,

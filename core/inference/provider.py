@@ -59,6 +59,7 @@ class OllamaProvider:
         timeout_seconds: float = 120.0,
         transport: httpx.AsyncBaseTransport | None = None,
         coding_timeout_seconds: float | None = None,
+        joint_vision_timeout_seconds: float = 240.0,
     ) -> None:
         self.base_url = base_url.rstrip("/")
         self.model = model
@@ -66,6 +67,7 @@ class OllamaProvider:
         self.coding_timeout_seconds = (
             timeout_seconds if coding_timeout_seconds is None else coding_timeout_seconds
         )
+        self.joint_vision_timeout_seconds = joint_vision_timeout_seconds
         self.transport = transport
         parsed = urlsplit(self.base_url)
         try:
@@ -88,13 +90,15 @@ class OllamaProvider:
             raise ValueError("Inference timeout must be between 1 and 600 seconds")
         if not 1 <= self.coding_timeout_seconds <= 600:
             raise ValueError("Coding inference timeout must be between 1 and 600 seconds")
+        if not 1 <= self.joint_vision_timeout_seconds <= 600:
+            raise ValueError("Joint Vision inference timeout must be between 1 and 600 seconds")
         self.last_metrics: InferenceMetrics | None = None
 
     async def generate(self, prompt: str, response_schema: dict[str, object]) -> str:
         return await self.generate_for_model(self.model, prompt, response_schema)
 
     async def embed(
-        self, inputs: Sequence[str], model: str = "qwen3-embedding:0.6b"
+        self, inputs: Sequence[str], model: str
     ) -> list[list[float]]:
         """Create bounded local Ollama embeddings without involving generation routing."""
         if not 1 <= len(inputs) <= 32 or any(
@@ -167,6 +171,8 @@ class OllamaProvider:
         prompt: str,
         response_schema: dict[str, object],
         image_bytes: bytes | Sequence[bytes],
+        *,
+        num_ctx: int | None = None,
     ) -> str:
         images = (image_bytes,) if isinstance(image_bytes, bytes) else tuple(image_bytes)
         if not 1 <= len(images) <= 4 or any(
@@ -178,7 +184,14 @@ class OllamaProvider:
             prompt,
             response_schema,
             images=[base64.b64encode(item).decode("ascii") for item in images],
-            num_ctx=8192 if model == "qwen3-vl:2b-instruct-q4_K_M" else None,
+            read_timeout_seconds=(
+                self.joint_vision_timeout_seconds if len(images) > 1 else None
+            ),
+            num_ctx=(
+                num_ctx
+                if num_ctx is not None
+                else 8192 if model == "qwen3-vl:2b-instruct-q4_K_M" else None
+            ),
             num_predict=4096 if len(images) > 1 else None,
         )
 
@@ -190,6 +203,7 @@ class OllamaProvider:
         *,
         images: list[str] | None = None,
         timeout_seconds: float | None = None,
+        read_timeout_seconds: float | None = None,
         num_ctx: int | None = None,
         num_predict: int | None = None,
     ) -> str:
@@ -198,10 +212,16 @@ class OllamaProvider:
         message: dict[str, object] = {"role": "user", "content": prompt}
         if images is not None:
             message["images"] = images
+        timeout = httpx.Timeout(timeout_seconds or self.timeout_seconds)
+        if read_timeout_seconds is not None:
+            timeout = httpx.Timeout(
+                timeout_seconds or self.timeout_seconds,
+                read=read_timeout_seconds,
+            )
         try:
             async with httpx.AsyncClient(
                 base_url=self.base_url,
-                timeout=httpx.Timeout(timeout_seconds or self.timeout_seconds),
+                timeout=timeout,
                 trust_env=False,
                 follow_redirects=False,
                 transport=self.transport,
@@ -244,7 +264,11 @@ class OllamaProvider:
             raise
         except httpx.TimeoutException as exc:
             raise ProviderError(
-                "inference_timeout", "Local inference exceeded its time limit."
+                "inference_timeout",
+                "Local inference exceeded its time limit.",
+                diagnostics={
+                    "elapsed_ms": max(0, round((time.perf_counter() - started) * 1000))
+                },
             ) from exc
         except httpx.HTTPStatusError as exc:
             raise ProviderError("inference_failed", "The local inference request failed.") from exc
@@ -266,13 +290,10 @@ class OllamaProvider:
 
     async def list_resident_models(self) -> dict[str, int]:
         runtime_models = await self.list_runtime_models()
-        if any(vram is None for vram in runtime_models.values()):
-            raise ProviderError(
-                "runtime_vram_unavailable",
-                "Ollama residency is available but VRAM metadata is missing.",
-            )
+        # Keep residency discovery useful when Ollama omits size_vram for CPU models.
+        # Callers that need resident IDs plus unknown values use list_runtime_models.
         return {
-            model_id: int(vram) for model_id, vram in runtime_models.items() if vram is not None
+            model_id: vram for model_id, vram in runtime_models.items() if vram is not None
         }
 
     async def list_runtime_models(self) -> dict[str, int | None]:

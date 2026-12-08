@@ -33,6 +33,9 @@ export function ModelsWorkspace({
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
+  const [embeddingChecks, setEmbeddingChecks] = useState<
+    Record<string, { status: "verified"; dimensions: number } | { status: "failed" }>
+  >({});
 
   const residentMap = new Map<string, number | null>();
   if (runtimeSnapshot?.status === "available") {
@@ -75,6 +78,25 @@ export function ModelsWorkspace({
       setNotice(`Saved ${targetId} as the default model for ${selectedPipeline}.`);
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : "The model default could not be saved.");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function verifyEmbedding(modelId: string) {
+    setBusy(true);
+    setError("");
+    setNotice("");
+    try {
+      const result = await api.verifyEmbeddingModel(modelId);
+      setEmbeddingChecks((current) => ({
+        ...current,
+        [modelId]: { status: "verified", dimensions: result.dimensions },
+      }));
+      setNotice(`${modelId} completed a local embedding check (${result.dimensions} dimensions).`);
+    } catch (cause) {
+      setEmbeddingChecks((current) => ({ ...current, [modelId]: { status: "failed" } }));
+      setError(cause instanceof Error ? cause.message : "The embedding check failed.");
     } finally {
       setBusy(false);
     }
@@ -213,6 +235,7 @@ export function ModelsWorkspace({
                   const isDefault = defaultValues.includes(model.model_id);
                   const canRemove =
                     model.installed && Boolean(inventory?.removal_available) && !isDefault;
+                  const embeddingCheck = embeddingChecks[model.model_id];
 
                   return (
                     <tr key={model.model_id}>
@@ -226,6 +249,23 @@ export function ModelsWorkspace({
                           >
                             {model.approved ? "Registered & approved" : "Unverified"}
                           </span>
+                          {model.capabilities.includes("embedding") && (
+                            <span
+                              className={`badge ${
+                                embeddingCheck?.status === "verified"
+                                  ? "badge-success"
+                                  : embeddingCheck?.status === "failed"
+                                    ? "badge-warning"
+                                    : "badge-neutral"
+                              }`}
+                            >
+                              {embeddingCheck?.status === "verified"
+                                ? `Operational · ${embeddingCheck.dimensions} dimensions`
+                                : embeddingCheck?.status === "failed"
+                                  ? "Runtime check failed"
+                                  : "Runtime not checked"}
+                            </span>
+                          )}
                         </div>
                       </td>
                       <td>
@@ -281,6 +321,16 @@ export function ModelsWorkspace({
                         </div>
                       </td>
                       <td>
+                        {model.capabilities.includes("embedding") && model.installed && (
+                          <button
+                            type="button"
+                            className="btn btn-secondary btn-sm"
+                            disabled={busy}
+                            onClick={() => void verifyEmbedding(model.model_id)}
+                          >
+                            {busy ? "Checking…" : "Verify embedding"}
+                          </button>
+                        )}
                         {canRemove ? (
                           <button
                             type="button"

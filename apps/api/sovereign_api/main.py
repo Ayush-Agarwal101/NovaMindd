@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import dataclasses
 import hashlib
 import json
 import logging
+import math
 import re
 import secrets
 import shutil
@@ -53,9 +55,11 @@ from apps.api.sovereign_api.schemas import (
     IndustrialWorkflowResponse,
     ModelRemovalApprovalResponse,
     ModelRemovalRequest,
+    ModelVerificationRequest,
     NetworkPermissionUpdate,
     PipelineModelSelection,
     QuestionRequest,
+    ResourceSettingsUpdate,
     RequestBodyTooLarge,
     VisionAnalysisBatchResponse,
     VisionAnalysisResponse,
@@ -131,16 +135,24 @@ from core.document_ai.vision import (
     source_reference,
 )
 from core.inference.provider import ModelProvider, OllamaProvider, ProviderError
+from core.inference.resources import detect_host_resources, resolve_resource_budget
 from core.inference.routing import (
+    EMBEDDING_CAPABILITY,
+    EMBEDDING_MODEL_ID,
+    LatencyTier,
     ModelInferenceTrace,
     ModelRouter,
     PipelineExecutionTrace,
+    RuntimeSnapshot,
+    TaskAnalysis,
+    TaskCategory,
     clear_runtime_workflow_stage,
     inference_trace_scope,
     runtime_activity_snapshot,
+    select_model,
     set_runtime_workflow_stage,
 )
-from core.retrieval.hybrid import EMBEDDING_MODEL, HybridRetriever
+from core.retrieval.hybrid import HybridRetriever
 from core.retrieval.search import Evidence
 from core.sandbox.bubblewrap import BubblewrapRunner, OperationProfile
 from core.sandbox.protocol import AuthenticatedRunnerClient
@@ -327,17 +339,28 @@ def create_app(
     )
     upload_slots = asyncio.Semaphore(2)
     inference_slot = asyncio.Semaphore(1)
+
+    async def current_resource_budget():
+        host_resources = await detect_host_resources()
+        return resolve_resource_budget(
+            host_resources,
+            mode=platform_settings.resource_mode,
+            reserve_mib=platform_settings.vram_reserve_mib,
+            manual_budget_mib=platform_settings.manual_vram_budget_mib,
+        )
+
     local_provider = provider or OllamaProvider(
         settings.ollama_base_url,
         settings.ollama_model,
         settings.inference_timeout_seconds,
         coding_timeout_seconds=settings.coding_inference_timeout_seconds,
+        joint_vision_timeout_seconds=settings.joint_vision_inference_timeout_seconds,
     )
     model_provider = (
         ModelRouter(
             local_provider,
-            vram_budget_mib=settings.model_vram_budget_mib,
             default_model_ids=platform_settings.default_models,
+            resource_budget_provider=current_resource_budget,
         )
         if provider is None
         else provider
@@ -357,7 +380,7 @@ def create_app(
                 "embedding_model_unavailable", "The local embedding model is unavailable."
             )
         async with inference_slot:
-            return await embed(texts, model=EMBEDDING_MODEL)
+            return await embed(texts, model=EMBEDDING_MODEL_ID)
 
     async def rerank_document_evidence(query: str, candidates: list[Evidence]) -> list[str]:
         bounded = candidates[:8]
@@ -642,13 +665,16 @@ def create_app(
         runtime_available = False
         try:
             list_installed = getattr(local_provider, "list_installed_models", None)
+            list_runtime = getattr(local_provider, "list_runtime_models", None)
             list_resident = getattr(local_provider, "list_resident_models", None)
-            if list_installed is None or list_resident is None:
+            if list_installed is None or (list_runtime is None and list_resident is None):
                 raise ProviderError(
                     "runtime_inventory_unavailable", "The provider does not expose model inventory."
                 )
             installed = await asyncio.wait_for(list_installed(), timeout=3)
-            resident = await asyncio.wait_for(list_resident(), timeout=3)
+            resident = await asyncio.wait_for(
+                list_runtime() if list_runtime else list_resident(), timeout=3
+            )
             runtime_available = True
         except (ProviderError, AttributeError, TimeoutError):
             pass
@@ -697,6 +723,7 @@ def create_app(
     async def platform_runtime(request: Request) -> dict[str, object]:
         _require_allow(authorization, _auth_request(request, "platform.read", "runtime", {}))
         observed_at = datetime.now(UTC).isoformat()
+        resources = await current_resource_budget()
         list_runtime = getattr(runtime_provider, "list_runtime_models", None)
         try:
             if list_runtime is None:
@@ -710,6 +737,7 @@ def create_app(
                 "status": "unavailable",
                 "observed_at": observed_at,
                 "models": [],
+                "resources": dataclasses.asdict(resources),
                 "activity": runtime_activity_snapshot(),
             }
         return {
@@ -719,7 +747,155 @@ def create_app(
                 {"model_id": model_id, "vram_mib": vram_mib}
                 for model_id, vram_mib in sorted(models.items())
             ],
+            "resources": dataclasses.asdict(resources),
             "activity": runtime_activity_snapshot(),
+        }
+
+    @api.get("/api/platform/resource-settings")
+    async def get_resource_settings(request: Request) -> dict[str, object]:
+        _require_allow(
+            authorization,
+            _auth_request(request, "platform.read", "inference-resources", {}),
+        )
+        return {
+            "mode": platform_settings.resource_mode,
+            "manual_vram_budget_mib": platform_settings.manual_vram_budget_mib,
+            "vram_reserve_mib": platform_settings.vram_reserve_mib,
+        }
+
+    @api.put("/api/platform/resource-settings")
+    async def update_resource_settings(
+        request: Request, payload: ResourceSettingsUpdate
+    ) -> dict[str, object]:
+        nonlocal platform_settings
+        _require_allow(
+            authorization,
+            _auth_request(
+                request,
+                "platform.configure",
+                "inference-resources",
+                payload.model_dump(mode="json"),
+            ),
+        )
+        host_resources = await detect_host_resources()
+        if (
+            payload.mode == "manual"
+            and host_resources.gpu_total_mib is not None
+            and payload.manual_vram_budget_mib + payload.vram_reserve_mib
+            > host_resources.gpu_total_mib
+        ):
+            raise HTTPException(
+                status_code=422,
+                detail={
+                    "code": "resource_budget_exceeds_gpu_capacity",
+                    "message": "The manual budget and reserve exceed detected GPU memory.",
+                },
+            )
+        updated = platform_settings.model_copy(
+            update={
+                "resource_mode": payload.mode,
+                "manual_vram_budget_mib": payload.manual_vram_budget_mib,
+                "vram_reserve_mib": payload.vram_reserve_mib,
+            }
+        )
+        platform_store.write(updated)
+        platform_settings = updated
+        return {
+            "mode": updated.resource_mode,
+            "manual_vram_budget_mib": updated.manual_vram_budget_mib,
+            "vram_reserve_mib": updated.vram_reserve_mib,
+        }
+
+    @api.post("/api/platform/models/verify")
+    async def verify_embedding_model(
+        request: Request, payload: ModelVerificationRequest
+    ) -> dict[str, object]:
+        _require_allow(
+            authorization,
+            _auth_request(
+                request,
+                "platform.read",
+                payload.model_id,
+                {"model_id": payload.model_id, "capability": EMBEDDING_CAPABILITY},
+            ),
+        )
+        registry = getattr(model_provider, "registry", None)
+        manifest = next(
+            (
+                item
+                for item in registry.entries()
+                if item.model_id == payload.model_id
+                and EMBEDDING_CAPABILITY in item.capabilities
+            ),
+            None,
+        ) if registry is not None else None
+        embed = getattr(local_provider, "embed", None)
+        if manifest is None or not callable(embed):
+            raise HTTPException(
+                status_code=422,
+                detail={
+                    "code": "model_verification_unsupported",
+                    "message": "This model has no registered embedding verification path.",
+                },
+            )
+        try:
+            installed = await asyncio.wait_for(
+                local_provider.list_installed_models(), timeout=3
+            )
+        except (ProviderError, AttributeError, TimeoutError) as exc:
+            raise HTTPException(
+                status_code=503,
+                detail={
+                    "code": "model_runtime_unavailable",
+                    "message": "Ollama installation status could not be checked.",
+                },
+            ) from exc
+        if payload.model_id not in installed:
+            raise HTTPException(
+                status_code=409,
+                detail={
+                    "code": "model_not_installed",
+                    "message": "The embedding model is not installed in Ollama.",
+                },
+            )
+        try:
+            async with inference_slot:
+                vectors = await asyncio.wait_for(
+                    embed(["SovereignAI local embedding verification"], model=payload.model_id),
+                    timeout=settings.inference_timeout_seconds,
+                )
+        except (ProviderError, TimeoutError, asyncio.TimeoutError) as exc:
+            raise HTTPException(
+                status_code=503,
+                detail={
+                    "code": getattr(exc, "code", "embedding_verification_failed"),
+                    "message": "The installed embedding model did not complete a local embedding request.",
+                },
+            ) from exc
+        vector = vectors[0] if isinstance(vectors, list) and len(vectors) == 1 else None
+        if (
+            not isinstance(vector, list)
+            or not vector
+            or len(vector) > 8192
+            or any(
+                not isinstance(value, (int, float))
+                or isinstance(value, bool)
+                or not math.isfinite(value)
+                for value in vector
+            )
+        ):
+            raise HTTPException(
+                status_code=503,
+                detail={
+                    "code": "embedding_verification_invalid",
+                    "message": "The local embedding response had an invalid vector shape.",
+                },
+            )
+        return {
+            "model_id": payload.model_id,
+            "capability": EMBEDDING_CAPABILITY,
+            "status": "verified",
+            "dimensions": len(vector),
         }
 
     @api.post("/api/platform/model-removal-approval", response_model=ModelRemovalApprovalResponse)
@@ -902,13 +1078,16 @@ def create_app(
             )
         try:
             list_installed = getattr(local_provider, "list_installed_models", None)
+            list_runtime = getattr(local_provider, "list_runtime_models", None)
             list_resident = getattr(local_provider, "list_resident_models", None)
-            if list_installed is None or list_resident is None:
+            if list_installed is None or (list_runtime is None and list_resident is None):
                 raise ProviderError(
                     "runtime_inventory_unavailable", "The provider does not expose model inventory."
                 )
             installed = await asyncio.wait_for(list_installed(), timeout=3)
-            resident = await asyncio.wait_for(list_resident(), timeout=3)
+            resident = await asyncio.wait_for(
+                list_runtime() if list_runtime else list_resident(), timeout=3
+            )
         except (ProviderError, AttributeError, TimeoutError) as exc:
             raise HTTPException(
                 status_code=503,
@@ -925,18 +1104,44 @@ def create_app(
                     "message": "Installations are never performed by model selection.",
                 },
             )
-        if (
-            sum(resident.values())
-            + (0 if selection.model_id in resident else manifest.estimated_vram_mib)
-            > settings.model_vram_budget_mib
-        ):
+        pipeline_category = {
+            "document": TaskCategory.DOCUMENT,
+            "vision": TaskCategory.VISION,
+            "coding": TaskCategory.CODING,
+            "reasoning": TaskCategory.REASONING,
+        }[selection.pipeline]
+        analysis = TaskAnalysis(
+            categories=frozenset({pipeline_category}),
+            required_capabilities=frozenset({required}),
+            latency_tier=(
+                LatencyTier.INTERACTIVE
+                if selection.pipeline == "coding"
+                else LatencyTier.STANDARD
+            ),
+        )
+        runtime_budget = await current_resource_budget()
+        try:
+            select_model(
+                analysis,
+                registry,
+                RuntimeSnapshot(
+                    frozenset(installed),
+                    resident,
+                    runtime_budget.effective_budget_mib,
+                    frozenset({selection.model_id}),
+                    available_vram_mib=runtime_budget.available_vram_mib,
+                    available_ram_mib=runtime_budget.ram_available_mib,
+                    resource_telemetry=True,
+                ),
+            )
+        except ProviderError as exc:
             raise HTTPException(
                 status_code=422,
                 detail={
                     "code": "model_resource_limit",
-                    "message": "The model exceeds the configured VRAM admission budget.",
+                    "message": "The model exceeds the available local resource budget.",
                 },
-            )
+            ) from exc
         defaults = dict(platform_settings.default_models)
         defaults[selection.pipeline] = selection.model_id
         updated_settings = platform_settings.model_copy(update={"default_models": defaults})
@@ -1364,13 +1569,18 @@ def create_app(
             provider_prompt_tokens = safe_count(getattr(metrics, "prompt_tokens", None))
             provider_generated_tokens = safe_count(getattr(metrics, "generated_tokens", None))
             provider_response_chars = safe_count(getattr(metrics, "response_chars", None))
+            provider_elapsed_ms = safe_count(
+                exc.diagnostics.get("elapsed_ms")
+                if isinstance(exc.diagnostics, dict)
+                else None
+            )
             if provider_response_chars is None and isinstance(exc.diagnostics, dict):
                 provider_response_chars = safe_count(exc.diagnostics.get("response_chars"))
             logger.warning(
                 "Vision inference failed code=%s cause_type=%s http_status=%s "
                 "ollama_error=%s validation_category=%s validation_detail=%s "
                 "provider_done=%s provider_done_reason=%s prompt_eval_count=%s "
-                "eval_count=%s response_chars=%s request_id=%s",
+                "eval_count=%s response_chars=%s provider_elapsed_ms=%s request_id=%s",
                 error_code,
                 cause_type,
                 http_status,
@@ -1382,6 +1592,7 @@ def create_app(
                 provider_prompt_tokens,
                 provider_generated_tokens,
                 provider_response_chars,
+                provider_elapsed_ms,
                 request.state.request_id,
             )
             if trace_capture.is_root:
@@ -1999,9 +2210,17 @@ def create_app(
                 model_trace=trace_capture.events,
             )
 
-        evidence = await hybrid_retriever.retrieve(
-            str(document_id), parsed, payload.question
-        )
+        with inference_trace_scope("document", request.state.request_id) as retrieval_trace_capture:
+            evidence = await hybrid_retriever.retrieve(
+                str(document_id), parsed, payload.question
+            )
+        retrieval_model_trace = retrieval_trace_capture.events
+        if retrieval_trace_capture.is_root:
+            _record_model_inference_events(
+                audit_sink,
+                principal_id=request.state.principal_id,
+                traces=retrieval_model_trace,
+            )
         if not evidence:
             request.state.workflow_document_failure_code = "workflow_insufficient_document_evidence"
             record_workflow_answer_validation(
@@ -2014,7 +2233,7 @@ def create_app(
                 outcome="rejected",
                 failure_code="document_evidence_not_retrieved",
             )
-            return _insufficient()
+            return _insufficient(retrieval_model_trace)
 
         prompt = _answer_prompt(payload.question, evidence)
         try:
@@ -2029,7 +2248,9 @@ def create_app(
                         raw_output = await generate_document(
                             prompt, AnswerDraft.model_json_schema()
                         )
+            document_model_trace = [*retrieval_model_trace, *trace_capture.events]
         except ProviderError as exc:
+            document_model_trace = [*retrieval_model_trace, *trace_capture.events]
             if trace_capture.is_root:
                 _record_model_inference_events(
                     audit_sink,
@@ -2042,7 +2263,7 @@ def create_app(
                     "code": exc.code,
                     "message": str(exc),
                     "diagnostics": exc.diagnostics,
-                    "inference_trace": trace_capture.events,
+                    "inference_trace": document_model_trace,
                 },
             ) from exc
         try:
@@ -2065,7 +2286,7 @@ def create_app(
                     principal_id=request.state.principal_id,
                     traces=trace_capture.events,
                 )
-            return _insufficient(trace_capture.events)
+            return _insufficient(document_model_trace)
         try:
             draft = AnswerDraft.model_validate(decoded_output)
         except ValidationError:
@@ -2134,7 +2355,7 @@ def create_app(
                     principal_id=request.state.principal_id,
                     traces=trace_capture.events,
                 )
-            return _insufficient(trace_capture.events)
+            return _insufficient(document_model_trace)
         if not draft.claims:
             request.state.workflow_document_failure_code = "workflow_document_claims_empty"
             record_workflow_answer_validation(
@@ -2153,7 +2374,7 @@ def create_app(
                     principal_id=request.state.principal_id,
                     traces=trace_capture.events,
                 )
-            return _insufficient(trace_capture.events)
+            return _insufficient(document_model_trace)
 
         evidence_by_id = {item.evidence_id: item for item in evidence}
         claims: list[AnswerClaim] = []
@@ -2185,7 +2406,7 @@ def create_app(
                         principal_id=request.state.principal_id,
                         traces=trace_capture.events,
                     )
-                return _insufficient(trace_capture.events)
+                return _insufficient(document_model_trace)
             citations = [
                 _citation(evidence_by_id[ref]) for ref in dict.fromkeys(claim.evidence_ids)
             ]
@@ -2205,7 +2426,9 @@ def create_app(
             claims_with_text=sum(bool(claim.text.strip()) for claim in draft.claims),
             outcome="passed",
         )
-        return AnswerResponse(status="answered", claims=claims, model_trace=trace_capture.events)
+        return AnswerResponse(
+            status="answered", claims=claims, model_trace=document_model_trace
+        )
 
     @api.post("/api/workflows/plan")
     async def create_unified_plan(
@@ -4692,9 +4915,21 @@ def _safe_vision_output_diagnostic(cause: BaseException | None) -> tuple[str, st
             "unavailable_finding_has_value",
             "unavailable findings cannot include a value",
         ),
-        "readable finding has no value": (
-            "readable_finding_missing_value",
-            "readable findings must include a value",
+        "finding statement is not meaningful": (
+            "finding_statement_missing",
+            "findings must include a meaningful statement",
+        ),
+        "finding value is empty": (
+            "finding_value_invalid",
+            "a supplied finding value cannot be empty",
+        ),
+        "numeric visual answer is missing": (
+            "numeric_visual_answer_missing",
+            "the requested numerical result is missing",
+        ),
+        "numeric answer is unsupported by critical findings": (
+            "numeric_answer_unsupported",
+            "the numerical answer lacks supporting answer-critical evidence",
         ),
         "final answer omits a readable finding value": (
             "final_answer_omits_finding_value",

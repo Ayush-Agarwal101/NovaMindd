@@ -23,7 +23,6 @@ from core.retrieval.search import (
 )
 from core.retrieval.search import retrieve as retrieve_lexical
 
-EMBEDDING_MODEL = "qwen3-embedding:0.6b"
 EMBED_BATCH_SIZE = 32
 RRF_K = 60
 EmbeddingFunction = Callable[[Sequence[str]], Awaitable[Sequence[Sequence[float]]]]

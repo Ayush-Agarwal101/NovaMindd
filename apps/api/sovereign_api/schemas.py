@@ -31,6 +31,14 @@ class PipelineModelSelection(BaseModel):
     model_id: str | None = Field(default=None, min_length=1, max_length=128)
 
 
+class ResourceSettingsUpdate(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    mode: Literal["automatic", "manual"]
+    manual_vram_budget_mib: int = Field(ge=512, le=131072)
+    vram_reserve_mib: int = Field(ge=0, le=65536)
+
+
 class NetworkPermissionUpdate(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -40,6 +48,12 @@ class NetworkPermissionUpdate(BaseModel):
 
 
 class ModelRemovalRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+
+    model_id: str = Field(min_length=1, max_length=128, pattern=r"^[A-Za-z0-9._:/-]+$")
+
+
+class ModelVerificationRequest(BaseModel):
     model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
 
     model_id: str = Field(min_length=1, max_length=128, pattern=r"^[A-Za-z0-9._:/-]+$")

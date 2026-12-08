@@ -11,6 +11,7 @@ from typing import Literal
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 
 Pipeline = Literal["document", "vision", "coding", "reasoning"]
+ResourceMode = Literal["automatic", "manual"]
 
 
 class PlatformSettings(BaseModel):
@@ -24,6 +25,9 @@ class PlatformSettings(BaseModel):
             "reasoning": "qwen2.5:3b",
         }
     )
+    resource_mode: ResourceMode = "automatic"
+    manual_vram_budget_mib: int = Field(default=4096, ge=512, le=131072)
+    vram_reserve_mib: int = Field(default=1024, ge=0, le=65536)
     # Outbound permissions remain false until an external enforcement backend exists.
     allow_internet: bool = False
     allow_model_downloads: bool = False
@@ -34,6 +38,8 @@ class PlatformSettings(BaseModel):
         expected = {"document", "vision", "coding", "reasoning"}
         if set(self.default_models) != expected:
             raise ValueError("All four pipeline defaults must be present")
+        if self.resource_mode not in {"automatic", "manual"}:
+            raise ValueError("Resource mode must be automatic or manual")
         for model_id in self.default_models.values():
             if model_id is not None and (
                 not model_id.strip()

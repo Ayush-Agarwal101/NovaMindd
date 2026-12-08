@@ -25,8 +25,8 @@ class Settings(BaseSettings):
     ollama_base_url: str = "http://127.0.0.1:11434"
     ollama_model: str = "qwen2.5:3b"
     inference_timeout_seconds: float = 120.0
+    joint_vision_inference_timeout_seconds: float = 240.0
     coding_inference_timeout_seconds: float = 240.0
-    model_vram_budget_mib: int = 6141
     retrieval_reranking_enabled: bool = True
     retrieval_candidate_limit: int = 16
 
@@ -124,18 +124,20 @@ class Settings(BaseSettings):
             raise ValueError("SOVEREIGN_INFERENCE_TIMEOUT_SECONDS must be between 1 and 600")
         return value
 
+    @field_validator("joint_vision_inference_timeout_seconds")
+    @classmethod
+    def joint_vision_timeout_must_be_bounded(cls, value: float) -> float:
+        if not 1 <= value <= 600:
+            raise ValueError(
+                "SOVEREIGN_JOINT_VISION_INFERENCE_TIMEOUT_SECONDS must be between 1 and 600"
+            )
+        return value
+
     @field_validator("coding_inference_timeout_seconds")
     @classmethod
     def coding_timeout_must_be_bounded(cls, value: float) -> float:
         if not 1 <= value <= 600:
             raise ValueError("SOVEREIGN_CODING_INFERENCE_TIMEOUT_SECONDS must be between 1 and 600")
-        return value
-
-    @field_validator("model_vram_budget_mib")
-    @classmethod
-    def model_vram_budget_must_be_bounded(cls, value: int) -> int:
-        if not 512 <= value <= 131072:
-            raise ValueError("SOVEREIGN_MODEL_VRAM_BUDGET_MIB must be between 512 and 131072")
         return value
 
     @field_validator("retrieval_candidate_limit")

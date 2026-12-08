@@ -638,7 +638,9 @@ export default function App() {
             status={platformStatus}
             networkConnection={networkConnection}
             internetState={internetState}
+            runtimeSnapshot={runtimeSnapshot}
             onRefresh={refreshPlatform}
+            onRefreshRuntime={() => void pollRuntimeOnce()}
             onNavigate={navigate}
           />
         )}
