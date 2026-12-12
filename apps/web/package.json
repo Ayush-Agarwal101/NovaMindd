@@ -6,6 +6,9 @@
   "scripts": {
     "dev": "vite --host 127.0.0.1 --strictPort",
     "build": "tsc --noEmit && vite build",
+    "test:render": "node scripts/test-markdown-rendering.mjs",
+    "test:trace": "node scripts/test-execution-trace.mjs",
+    "test:multidoc": "node scripts/test-multi-doc-ui.mjs",
     "preview": "vite preview --host 127.0.0.1 --strictPort"
   },
   "dependencies": {

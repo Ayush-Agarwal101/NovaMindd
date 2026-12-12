@@ -27,7 +27,9 @@ export type DocumentInfo = {
 export type Citation = {
   evidence_id: string;
   document_id: string;
+  document_name?: string | null;
   page_number: number;
+  section?: string | null;
   excerpt: string;
 };
 
@@ -61,6 +63,7 @@ export type Answer = {
   claims: { text: string; citations: Citation[] }[];
   message?: string | null;
   model_trace?: ModelTrace[];
+  execution_id?: string | null;
 };
 
 export type RuntimeModel = {
@@ -213,6 +216,56 @@ export type VisionBatchResult = {
   }[];
   conflicts?: { finding_ids: string[]; description: string; source_refs: string[] }[];
   unresolved_information?: { description: string; image_indices: number[] }[];
+  execution_id?: string | null;
+};
+
+export type DetailedCaptureMode = "off" | "next" | "always";
+
+export type DetailedCapture = {
+  execution_id: string;
+  created_at: string;
+  expires_at: string;
+  events: { timestamp: string; stage: string; kind: string; value: unknown }[];
+};
+
+export type PersistedExecutionEvent = {
+  timestamp: string;
+  completed_at?: string;
+  request_id: string;
+  execution_id?: string;
+  action: string;
+  outcome: string;
+  reason_code: string;
+  pipeline: string | null;
+  label?: string;
+  model_id: string | null;
+  models?: string[];
+  duration_ms: number | null;
+  has_detailed_capture?: boolean;
+  stage_count?: number;
+};
+
+export type ExecutionStageRecord = {
+  source: "diagnostics" | "audit";
+  stage_id: string;
+  event_type: string;
+  timestamp: string;
+  duration_ms: number | null;
+  outcome: string;
+  model_id: string | null;
+  counts?: Record<string, number>;
+  error_category: string | null;
+  details: Record<string, unknown> | null;
+};
+
+export type ExecutionDetail = {
+  overview: PersistedExecutionEvent & {
+    detailed_capture_enabled: boolean;
+    capture_expires_at: string | null;
+  };
+  stages: ExecutionStageRecord[];
+  model_trace?: ModelTrace[];
+  capture: DetailedCapture | null;
 };
 
 export type CodingOperation = "analyze" | "execute" | "generate" | "explain" | "review";
@@ -220,6 +273,12 @@ export type CodingOperation = "analyze" | "execute" | "generate" | "explain" | "
 export type CodingFilePayload = {
   filename: string;
   content_base64: string;
+};
+
+export type CodingExecutionApproval = {
+  approval_id: string;
+  code_sha256: string;
+  expires_in_seconds: number;
 };
 
 export type CodingResult = {
@@ -238,6 +297,7 @@ export type CodingResult = {
   model_id?: string | null;
   output_files?: CodingFilePayload[];
   model_trace: ModelTrace[];
+  execution_id?: string | null;
 };
 
 export type PlanStage = {
@@ -272,6 +332,7 @@ export type WorkflowStageOutcome = {
 };
 
 export type WorkflowRunResult = {
+  execution_id?: string | null;
   status: "completed" | "failed" | "cancelled";
   stages: WorkflowStageOutcome[];
   inference_trace: ModelTrace[];

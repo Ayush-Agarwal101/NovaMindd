@@ -3,7 +3,7 @@ from __future__ import annotations
 import asyncio
 import sqlite3
 
-from core.document_ai.pdf import ParsedPage, ParsedPDF
+from core.document_ai.pdf import ParsedPage, ParsedPDF, ParsedVisual
 from core.retrieval.hybrid import HybridRetriever
 from core.retrieval.search import retrieve as retrieve_bm25
 
@@ -131,5 +131,71 @@ def test_embedding_failure_keeps_bm25_fallback(tmp_path) -> None:
         )
         assert evidence[0].evidence_id == "doc-a:p1:c0"
         assert "30 days" in evidence[0].text
+
+    asyncio.run(scenario())
+
+
+def test_visual_evidence_uses_hybrid_index_and_keeps_pdf_region_provenance(tmp_path) -> None:
+    async def scenario() -> None:
+        image = b"normalized png bytes"
+        visual = ParsedVisual(
+            visual_id="p2-v1",
+            page_number=2,
+            bbox=(10.0, 20.0, 300.0, 240.0),
+            kind="vector_diagram",
+            image_png=image,
+            caption="Downtime causes by percentage",
+            surrounding_text="Maintenance report, second quarter",
+            ocr_text="Power failure 42%, jam 31%, sensor 18%",
+        )
+        document = ParsedPDF(
+            page_count=2,
+            pages=(ParsedPage(page_number=1, text="Ordinary document text."), ParsedPage(page_number=2, text="Explanatory prose.")),
+            visuals=(visual,),
+        )
+        embed = TinyEmbedder()
+        retriever = HybridRetriever(tmp_path / "visual.sqlite3", embed)
+        evidence = await retriever.retrieve("doc-v", document, "downtime power failure share")
+        selected = next(item for item in evidence if item.visual_id == "p2-v1")
+        assert selected.evidence_id == "doc-v:p2:visual:p2-v1"
+        assert selected.page_number == 2
+        assert "42%" in selected.text
+        assert "Power failure" not in document.pages[1].text
+
+        cache_key = "question-and-image-digest"
+        retriever.cache_visual_analysis("doc-v", visual.visual_id, cache_key, "Power failure is largest.")
+        assert retriever.get_visual_analysis("doc-v", cache_key) == "Power failure is largest."
+        retriever.delete_document("doc-v")
+        assert retriever.get_visual_analysis("doc-v", cache_key) is None
+
+    asyncio.run(scenario())
+
+
+def test_hybrid_retriever_preserves_section_and_word_safe_truncation(tmp_path) -> None:
+    async def scenario() -> None:
+        document = ParsedPDF(
+            page_count=1,
+            pages=(
+                ParsedPage(
+                    page_number=1,
+                    text=(
+                        "## 3. Turbine Diagnostics\n"
+                        "Vibration sensors record harmonic spikes across bearing housings."
+                    ),
+                ),
+            ),
+        )
+        embed = TinyEmbedder()
+        retriever = HybridRetriever(tmp_path / "hybrid_section.sqlite3", embed)
+        await retriever.index_document("doc-s", document)
+        results = await retriever.retrieve("doc-s", document, "vibration harmonic", max_chars=42)
+        assert results
+        hit = results[0]
+        assert hit.document_id == "doc-s"
+        assert hit.evidence_id == "doc-s:p1:c0"
+        assert hit.page_number == 1
+        assert hit.section == "3. Turbine Diagnostics"
+        assert len(hit.text) <= 42
+        assert not hit.text.endswith("harm")
 
     asyncio.run(scenario())

@@ -1,206 +1,149 @@
-import type { ReactNode } from "react";
+import { createElement, type ReactNode } from "react";
 
+/**
+ * Safe answer renderer for headings, paragraphs, emphasis, code, lists, quotes, rules, and tables.
+ * Links and images stay inert text; this intentionally supports only a small Markdown subset.
+ */
 function renderInline(text: string, keyPrefix: string): ReactNode[] {
-  const tokens: ReactNode[] = [];
-  const pattern = /(\*\*[^*\n]+?\*\*|`[^`\n]+?`|\*[^*\n]+?\*)/g;
-  let lastIndex = 0;
+  const result: ReactNode[] = [];
+  const pattern = /\\([\\`*_[\]{}()#+.!>|~-])|(`+)([^`]*?)\2|(!?)\[([^\]]*)\]\([^)]*\)|(\*\*|__)(?=\S)(.+?\S)\6|([*_])(?=\S)(.+?\S)\8/g;
+  let cursor = 0;
   let match: RegExpExecArray | null;
-  let tokenIdx = 0;
-
+  let index = 0;
   while ((match = pattern.exec(text)) !== null) {
-    if (match.index > lastIndex) {
-      tokens.push(text.slice(lastIndex, match.index));
+    if (match.index > cursor) result.push(text.slice(cursor, match.index));
+    const key = `${keyPrefix}-${index++}`;
+    if (match[1] !== undefined) {
+      result.push(match[1]);
+    } else if (match[2]) {
+      result.push(<code className="md-inline-code mono" key={key}>{match[3]}</code>);
+    } else if (match[4] !== undefined) {
+      // Keep link labels readable, but never create active links or remote images.
+      result.push(match[5]);
+    } else if (match[6]) {
+      result.push(<strong key={key}>{match[7]}</strong>);
+    } else if (match[8]) {
+      result.push(<em key={key}>{match[9]}</em>);
     }
-    const raw = match[0];
-    if (raw.startsWith("**") && raw.endsWith("**")) {
-      tokens.push(<strong key={`${keyPrefix}-b-${tokenIdx++}`}>{raw.slice(2, -2)}</strong>);
-    } else if (raw.startsWith("`") && raw.endsWith("`")) {
-      tokens.push(
-        <code className="md-inline-code mono" key={`${keyPrefix}-c-${tokenIdx++}`}>
-          {raw.slice(1, -1)}
-        </code>,
-      );
-    } else if (raw.startsWith("*") && raw.endsWith("*")) {
-      tokens.push(<em key={`${keyPrefix}-i-${tokenIdx++}`}>{raw.slice(1, -1)}</em>);
-    } else {
-      tokens.push(raw);
-    }
-    lastIndex = pattern.lastIndex;
+    cursor = pattern.lastIndex;
   }
+  if (cursor < text.length) result.push(text.slice(cursor));
+  return result;
+}
 
-  if (lastIndex < text.length) {
-    tokens.push(text.slice(lastIndex));
-  }
-  return tokens;
+function cells(line: string): string[] {
+  const value = line.trim().replace(/^\|/, "").replace(/\|$/, "");
+  // Escaped pipes are not table separators in this small Markdown subset.
+  return value.split(/(?<!\\)\|/).map((cell) => cell.trim().replace(/\\\|/g, "|"));
 }
 
 function isTableSeparator(line: string): boolean {
-  const trimmed = line.trim();
-  if (!trimmed.includes("|")) return false;
-  const cells = trimmed
-    .replace(/^\|/, "")
-    .replace(/\|$/, "")
-    .split("|")
-    .map((c) => c.trim());
-  return cells.length > 0 && cells.every((c) => /^:?-{3,}:?$/.test(c));
+  return line.includes("|") && cells(line).every((cell) => /^:?-{3,}:?$/.test(cell));
 }
 
-function splitTableRow(line: string): string[] {
-  return line
-    .trim()
-    .replace(/^\|/, "")
-    .replace(/\|$/, "")
-    .split("|")
-    .map((cell) => cell.trim());
+function listMarker(line: string): { indent: number; ordered: boolean; text: string } | null {
+  const match = /^(\s*)(?:([-+*])|(\d+)[.)])\s+(.+?)\s*$/.exec(line);
+  return match
+    ? { indent: match[1].replace(/\t/g, "  ").length, ordered: Boolean(match[3]), text: match[4] }
+    : null;
+}
+
+function isBlockStart(lines: string[], index: number): boolean {
+  const line = lines[index]?.trim() ?? "";
+  return !line || /^(```+|~~~+)/.test(line) || /^#{1,6}\s+/.test(line) ||
+    /^>/.test(line) || /^(?:[-*_]\s*){3,}$/.test(line) || Boolean(listMarker(lines[index])) ||
+    (index + 1 < lines.length && isTableSeparator(lines[index + 1]));
+}
+
+function renderList(lines: string[], start: number, key: string): { node: ReactNode; next: number } {
+  const first = listMarker(lines[start])!;
+  const baseIndent = first.indent;
+  const items: ReactNode[] = [];
+  let index = start;
+  while (index < lines.length) {
+    const marker = listMarker(lines[index]);
+    if (!marker || marker.indent < baseIndent) break;
+    if (marker.indent > baseIndent) break;
+    const itemKey = `${key}-item-${items.length}`;
+    const content: ReactNode[] = [renderInline(marker.text, itemKey)];
+    index += 1;
+    while (index < lines.length) {
+      const nextMarker = listMarker(lines[index]);
+      if (nextMarker && nextMarker.indent <= baseIndent) break;
+      if (!lines[index].trim()) {
+        let lookahead = index + 1;
+        while (lookahead < lines.length && !lines[lookahead].trim()) lookahead += 1;
+        if (listMarker(lines[lookahead])?.indent! > baseIndent) { index += 1; continue; }
+        break;
+      }
+      if (nextMarker && nextMarker.indent > baseIndent) {
+        const nested = renderList(lines, index, `${itemKey}-nested-${content.length}`);
+        content.push(nested.node);
+        index = nested.next;
+      } else if (/^\s+\S/.test(lines[index])) {
+        content.push(<span className="md-list-continuation" key={`${itemKey}-cont-${content.length}`}>{renderInline(lines[index].trim(), `${itemKey}-cont-${content.length}`)}</span>);
+        index += 1;
+      } else break;
+    }
+    items.push(<li key={itemKey}>{content}</li>);
+  }
+  const Tag = first.ordered ? "ol" : "ul";
+  return { node: createElement(Tag, { className: `md-list${first.ordered ? " md-ol" : ""}`, key }, items), next: index };
+}
+
+function renderBlocks(input: string[], keyPrefix: string): ReactNode[] {
+  const lines = input;
+  const output: ReactNode[] = [];
+  let index = 0;
+  let block = 0;
+  while (index < lines.length) {
+    const raw = lines[index];
+    const line = raw.trim();
+    const key = `${keyPrefix}-b${block++}`;
+    if (!line) { index += 1; continue; }
+    const fence = /^(```+|~~~+)(.*)$/.exec(line);
+    if (fence) {
+      const code: string[] = [];
+      index += 1;
+      while (index < lines.length && !new RegExp(`^\\s*${fence[1][0]}{${fence[1].length},}`).test(lines[index])) code.push(lines[index++]);
+      if (index < lines.length) index += 1;
+      output.push(<pre className="code-block md-code-block" key={key}><code>{code.join("\n")}</code></pre>);
+      continue;
+    }
+    const heading = /^(#{1,6})\s+(.+?)\s*#*$/.exec(line);
+    if (heading) {
+      const level = Math.min(heading[1].length, 4) + 1;
+      output.push(createElement(`h${level}`, { className: `md-heading md-h${Math.min(level - 1, 4)}`, key }, renderInline(heading[2], key)));
+      index += 1;
+      continue;
+    }
+    if (/^(?:[-*_]\s*){3,}$/.test(line)) { output.push(<hr className="md-rule" key={key} />); index += 1; continue; }
+    if (line.startsWith(">")) {
+      const quote: string[] = [];
+      while (index < lines.length && /^\s*>/.test(lines[index])) quote.push(lines[index++].replace(/^\s*> ?/, ""));
+      output.push(<blockquote className="md-quote" key={key}>{renderBlocks(quote, key)}</blockquote>);
+      continue;
+    }
+    if (index + 1 < lines.length && isTableSeparator(lines[index + 1]) && line.includes("|")) {
+      const headers = cells(line); index += 2; const rows: string[][] = [];
+      while (index < lines.length && lines[index].trim().includes("|") && lines[index].trim()) rows.push(cells(lines[index++]));
+      output.push(<div className="table-scroll md-table-wrap" key={key}><table className="data-table md-table"><thead><tr>{headers.map((cell, col) => <th key={`${key}-h${col}`}>{renderInline(cell, `${key}-h${col}`)}</th>)}</tr></thead><tbody>{rows.map((row, r) => <tr key={`${key}-r${r}`}>{headers.map((_, col) => <td key={`${key}-r${r}c${col}`}>{renderInline(row[col] ?? "", `${key}-r${r}c${col}`)}</td>)}</tr>)}</tbody></table></div>);
+      continue;
+    }
+    if (listMarker(raw)) {
+      const parsed = renderList(lines, index, key);
+      output.push(parsed.node);
+      index = Math.max(parsed.next, index + 1);
+      continue;
+    }
+    const paragraph: string[] = [];
+    while (index < lines.length && !isBlockStart(lines, index)) paragraph.push(lines[index++].trim());
+    if (!paragraph.length) { paragraph.push(lines[index++].trim()); }
+    output.push(<p className="md-paragraph" key={key}>{renderInline(paragraph.join(" "), key)}</p>);
+  }
+  return output;
 }
 
 export function MarkdownContent({ content }: { content: string }) {
-  const lines = content.replace(/\r\n/g, "\n").split("\n");
-  const blocks: ReactNode[] = [];
-  let i = 0;
-  let blockKey = 0;
-
-  while (i < lines.length) {
-    const line = lines[i];
-    const trimmed = line.trim();
-
-    if (!trimmed) {
-      i += 1;
-      continue;
-    }
-
-    // Fenced code block
-    if (trimmed.startsWith("```")) {
-      const codeLines: string[] = [];
-      i += 1;
-      while (i < lines.length && !lines[i].trim().startsWith("```")) {
-        codeLines.push(lines[i]);
-        i += 1;
-      }
-      if (i < lines.length) i += 1;
-      blocks.push(
-        <pre className="code-block md-code-block" key={`code-${blockKey++}`}>
-          {codeLines.join("\n")}
-        </pre>,
-      );
-      continue;
-    }
-
-    // Heading (# .. ####)
-    const headingMatch = /^(#{1,4})\s+(.+)$/.exec(trimmed);
-    if (headingMatch) {
-      const level = headingMatch[1].length;
-      const headingText = headingMatch[2].trim();
-      const k = `h-${blockKey++}`;
-      if (level === 1) {
-        blocks.push(<h3 className="md-h1" key={k}>{renderInline(headingText, k)}</h3>);
-      } else if (level === 2) {
-        blocks.push(<h4 className="md-h2" key={k}>{renderInline(headingText, k)}</h4>);
-      } else {
-        blocks.push(<h5 className="md-h3" key={k}>{renderInline(headingText, k)}</h5>);
-      }
-      i += 1;
-      continue;
-    }
-
-    // Markdown table
-    if (trimmed.includes("|") && i + 1 < lines.length && isTableSeparator(lines[i + 1])) {
-      const headers = splitTableRow(line);
-      i += 2;
-      const rows: string[][] = [];
-      while (i < lines.length && lines[i].trim().includes("|") && lines[i].trim() !== "") {
-        rows.push(splitTableRow(lines[i]));
-        i += 1;
-      }
-      const k = `tbl-${blockKey++}`;
-      blocks.push(
-        <div className="table-scroll md-table-wrap" key={k}>
-          <table className="data-table">
-            <thead>
-              <tr>
-                {headers.map((h, hIdx) => (
-                  <th key={`${k}-h-${hIdx}`}>{renderInline(h, `${k}-h-${hIdx}`)}</th>
-                ))}
-              </tr>
-            </thead>
-            <tbody>
-              {rows.map((row, rIdx) => (
-                <tr key={`${k}-r-${rIdx}`}>
-                  {headers.map((_, cIdx) => (
-                    <td key={`${k}-r-${rIdx}-c-${cIdx}`}>
-                      {renderInline(row[cIdx] ?? "", `${k}-r-${rIdx}-c-${cIdx}`)}
-                    </td>
-                  ))}
-                </tr>
-              ))}
-            </tbody>
-          </table>
-        </div>,
-      );
-      continue;
-    }
-
-    // Unordered bullet list
-    if (/^[-*•]\s+/.test(trimmed)) {
-      const items: string[] = [];
-      while (i < lines.length && /^[-*•]\s+/.test(lines[i].trim())) {
-        items.push(lines[i].trim().replace(/^[-*•]\s+/, ""));
-        i += 1;
-      }
-      const k = `ul-${blockKey++}`;
-      blocks.push(
-        <ul className="md-list" key={k}>
-          {items.map((item, idx) => (
-            <li key={`${k}-${idx}`}>{renderInline(item, `${k}-${idx}`)}</li>
-          ))}
-        </ul>,
-      );
-      continue;
-    }
-
-    // Ordered numbered list
-    if (/^\d+[.)]\s+/.test(trimmed)) {
-      const items: string[] = [];
-      while (i < lines.length && /^\d+[.)]\s+/.test(lines[i].trim())) {
-        items.push(lines[i].trim().replace(/^\d+[.)]\s+/, ""));
-        i += 1;
-      }
-      const k = `ol-${blockKey++}`;
-      blocks.push(
-        <ol className="md-list md-ol" key={k}>
-          {items.map((item, idx) => (
-            <li key={`${k}-${idx}`}>{renderInline(item, `${k}-${idx}`)}</li>
-          ))}
-        </ol>,
-      );
-      continue;
-    }
-
-    // Paragraph (collect consecutive non-special lines; keep single-newline bold section lead-ins separate)
-    const paraLines: string[] = [];
-    while (i < lines.length) {
-      const current = lines[i].trim();
-      if (
-        !current ||
-        current.startsWith("```") ||
-        /^#{1,4}\s+/.test(current) ||
-        /^[-*•]\s+/.test(current) ||
-        /^\d+[.)]\s+/.test(current) ||
-        (current.includes("|") && i + 1 < lines.length && isTableSeparator(lines[i + 1])) ||
-        (paraLines.length > 0 && /^\*\*[^*\n]{2,60}:\*\*/.test(current))
-      ) {
-        break;
-      }
-      paraLines.push(current);
-      i += 1;
-    }
-    const k = `p-${blockKey++}`;
-    blocks.push(
-      <p className="md-paragraph" key={k}>
-        {renderInline(paraLines.join(" "), k)}
-      </p>,
-    );
-  }
-
-  return <div className="md-document">{blocks}</div>;
+  return <div className="md-document">{renderBlocks(content.replace(/\r\n?/g, "\n").split("\n"), "md")}</div>;
 }

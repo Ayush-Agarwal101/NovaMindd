@@ -1,5 +1,5 @@
-import type { FormEvent } from "react";
-import type { Answer, ArtifactPreview, DocumentInfo } from "../types/api";
+import { useState, type FormEvent } from "react";
+import type { Answer, ArtifactPreview, DetailedCaptureMode, DocumentInfo } from "../types/api";
 import {
   IconAlert,
   IconArrowRight,
@@ -11,34 +11,88 @@ import {
   IconUpload,
 } from "../components/Icons";
 import { EvidenceAccordion } from "../components/EvidenceAccordion";
+import { MarkdownContent } from "../components/MarkdownContent";
 import { ModelTracePanel } from "../components/ModelTracePanel";
 import { ReportExportActions } from "../components/ReportExportActions";
 import { formatDateTime } from "../components/StatusBadge";
 import { reportCitations, reportText, sourceNameByDocumentId } from "./reportText";
 
+export const MAX_DOCUMENT_SELECTION = 8;
+
+export function toggleSelectedDocumentIds(
+  current: string[],
+  documentId: string,
+  maxSelection = MAX_DOCUMENT_SELECTION,
+): { next: string[]; limitReached: boolean } {
+  if (current.includes(documentId)) {
+    return { next: current.filter((id) => id !== documentId), limitReached: false };
+  }
+  if (current.length >= maxSelection) {
+    return { next: current, limitReached: true };
+  }
+  return { next: [...current, documentId], limitReached: false };
+}
+
 export function DocumentWorkspace(props: {
   documents: DocumentInfo[];
   selectedId: string;
+  selectedIds?: string[];
   selectedDocument?: DocumentInfo;
   answer: Answer | null;
   answerKind: "answer" | "summary";
   question: string;
   busyAction: string;
+  detailedCaptureMode?: DetailedCaptureMode;
   artifactObjective: string;
   artifactFormat: "docx" | "xlsx" | "pptx";
   artifactPreview: ArtifactPreview | null;
   artifactLink: string;
   setSelectedId: (id: string) => void;
+  setSelectedIds?: (ids: string[]) => void;
   setQuestion: (question: string) => void;
   setArtifactObjective: (objective: string) => void;
   setArtifactFormat: (format: "docx" | "xlsx" | "pptx") => void;
   upload: (file?: File) => Promise<DocumentInfo | undefined>;
-  ask: (question: string, kind: "answer" | "summary") => Promise<void>;
+  ask: (question: string, kind: "answer" | "summary", captureDetails?: boolean) => Promise<void>;
   prepareArtifact: (event: FormEvent<HTMLFormElement>) => Promise<void>;
   approveAndRender: () => void;
   removeDocument: (id: string) => void;
 }) {
   const busy = Boolean(props.busyAction);
+  const [captureDetails, setCaptureDetails] = useState(false);
+  const [selectionNotice, setSelectionNotice] = useState("");
+  const activeIds =
+    props.selectedIds && props.selectedIds.length > 0
+      ? props.selectedIds
+      : props.selectedId
+        ? [props.selectedId]
+        : [];
+  const docById = new Map(props.documents.map((doc) => [doc.document_id, doc]));
+  const selectedDocuments = activeIds
+    .map((id) => docById.get(id))
+    .filter((doc): doc is DocumentInfo => Boolean(doc));
+  const isMultiDocument = activeIds.length > 1;
+  const primaryDocument = selectedDocuments[0] ?? props.selectedDocument;
+
+  function handleToggleSelection(documentId: string) {
+    if (!props.setSelectedIds) {
+      props.setSelectedId(documentId);
+      return;
+    }
+    const { next, limitReached } = toggleSelectedDocumentIds(activeIds, documentId);
+    if (limitReached) {
+      setSelectionNotice(`You can select up to ${MAX_DOCUMENT_SELECTION} documents per question.`);
+      return;
+    }
+    setSelectionNotice("");
+    props.setSelectedIds(next);
+  }
+
+  function askOnce(question: string, kind: "answer" | "summary") {
+    const capture = captureDetails;
+    setCaptureDetails(false);
+    void props.ask(question, kind, capture);
+  }
 
   return (
     <div className="document-workspace">
@@ -50,7 +104,11 @@ export function DocumentWorkspace(props: {
               <h2>Document Library</h2>
             </div>
             {props.documents.length > 0 && (
-              <span className="count-pill mono">{props.documents.length}</span>
+              <span className="count-pill mono">
+                {isMultiDocument
+                  ? `${activeIds.length}/${MAX_DOCUMENT_SELECTION}`
+                  : props.documents.length}
+              </span>
             )}
           </div>
 
@@ -83,7 +141,7 @@ export function DocumentWorkspace(props: {
               </div>
             ) : (
               props.documents.map((doc) => {
-                const selected = doc.document_id === props.selectedId;
+                const selected = activeIds.includes(doc.document_id);
                 const ext = doc.filename.split(".").pop()?.slice(0, 4).toUpperCase() ?? "DOC";
                 return (
                   <div
@@ -91,13 +149,26 @@ export function DocumentWorkspace(props: {
                     className={`doc-list-item ${selected ? "selected" : ""}`}
                     title={doc.filename}
                   >
+                    {props.setSelectedIds && (
+                      <input
+                        type="checkbox"
+                        className="doc-multi-checkbox"
+                        checked={selected}
+                        disabled={busy}
+                        aria-label={`Include ${doc.filename} in selection`}
+                        onChange={() => handleToggleSelection(doc.document_id)}
+                      />
+                    )}
                     <button
                       type="button"
                       className="doc-list-select filename-tooltip-host"
                       title={doc.filename}
                       data-fullname={doc.filename}
                       aria-label={`${doc.filename}, ${doc.page_count} pages`}
-                      onClick={() => props.setSelectedId(doc.document_id)}
+                      onClick={() => {
+                        setSelectionNotice("");
+                        props.setSelectedId(doc.document_id);
+                      }}
                     >
                       <span className="doc-ext-badge mono">{ext}</span>
                       <span className="doc-item-info">
@@ -129,7 +200,13 @@ export function DocumentWorkspace(props: {
 
         {/* Right Primary Analysis Workspace */}
         <section className="doc-analysis-pane">
-          {!props.selectedDocument ? (
+          {selectionNotice && (
+            <div className="notice-banner notice-warning" role="status">
+              <IconAlert size={16} />
+              <span>{selectionNotice}</span>
+            </div>
+          )}
+          {activeIds.length === 0 || (!primaryDocument && selectedDocuments.length === 0) ? (
             <div className="empty-panel centered">
               <IconDocument size={28} />
               <h3>Select or upload a document</h3>
@@ -142,37 +219,77 @@ export function DocumentWorkspace(props: {
             <>
               <header className="doc-active-bar">
                 <div className="doc-active-info">
-                  <span className="eyebrow-label">Selected Document</span>
-                  <h2 title={props.selectedDocument.filename}>{props.selectedDocument.filename}</h2>
-                  <div className="doc-active-meta">
-                    <span>{props.selectedDocument.page_count} pages</span>
-                    <span>·</span>
-                    <span>Added {formatDateTime(props.selectedDocument.created_at)}</span>
-                  </div>
-                  <details className="doc-metadata-details">
-                    <summary>Document Details</summary>
-                    <dl className="doc-metadata-grid mono">
-                      <div>
-                        <dt>Filename</dt>
-                        <dd>{props.selectedDocument.filename}</dd>
+                  {isMultiDocument ? (
+                    <>
+                      <span className="eyebrow-label">
+                        Selected Documents ({selectedDocuments.length || activeIds.length} / {MAX_DOCUMENT_SELECTION})
+                      </span>
+                      <h2>Multi-Document Intelligence</h2>
+                      <div className="doc-selected-chips" aria-label="Selected documents">
+                        {activeIds.map((docId) => {
+                          const doc = docById.get(docId);
+                          const label = doc?.filename ?? `Missing document (${docId.slice(0, 8)}…)`;
+                          return (
+                            <span
+                              key={docId}
+                              className={`doc-selected-chip ${doc ? "" : "missing"}`}
+                              title={doc ? doc.filename : `Missing document ${docId}`}
+                            >
+                              <span>{label}</span>
+                              <button
+                                type="button"
+                                className="doc-selected-chip-remove"
+                                disabled={busy}
+                                aria-label={`Remove ${label} from selection`}
+                                onClick={() => handleToggleSelection(docId)}
+                              >
+                                ×
+                              </button>
+                            </span>
+                          );
+                        })}
                       </div>
-                      <div>
-                        <dt>Document ID</dt>
-                        <dd>{props.selectedDocument.document_id}</dd>
+                    </>
+                  ) : (
+                    <>
+                      <span className="eyebrow-label">Selected Document</span>
+                      <h2 title={primaryDocument!.filename}>{primaryDocument!.filename}</h2>
+                      <div className="doc-active-meta">
+                        <span>{primaryDocument!.page_count} pages</span>
+                        <span>·</span>
+                        <span>Added {formatDateTime(primaryDocument!.created_at)}</span>
                       </div>
-                      <div>
-                        <dt>Status</dt>
-                        <dd>{props.selectedDocument.ingestion_status}</dd>
-                      </div>
-                    </dl>
-                  </details>
+                      <details className="doc-metadata-details">
+                        <summary>Document Details</summary>
+                        <dl className="doc-metadata-grid mono">
+                          <div>
+                            <dt>Filename</dt>
+                            <dd>{primaryDocument!.filename}</dd>
+                          </div>
+                          <div>
+                            <dt>Document ID</dt>
+                            <dd>{primaryDocument!.document_id}</dd>
+                          </div>
+                          <div>
+                            <dt>Status</dt>
+                            <dd>{primaryDocument!.ingestion_status}</dd>
+                          </div>
+                        </dl>
+                      </details>
+                    </>
+                  )}
                 </div>
                 <button
                   type="button"
                   className="btn btn-secondary"
-                  disabled={busy}
+                  disabled={busy || isMultiDocument}
+                  title={
+                    isMultiDocument
+                      ? "Full-document summary supports one document at a time."
+                      : undefined
+                  }
                   onClick={() =>
-                    void props.ask("Summarise what this document is trying to say.", "summary")
+                    askOnce("Summarise what this document is trying to say.", "summary")
                   }
                 >
                   {props.busyAction === "summarize" ? (
@@ -194,7 +311,7 @@ export function DocumentWorkspace(props: {
                 className="doc-question-box doc-question-primary"
                 onSubmit={(event) => {
                   event.preventDefault();
-                  void props.ask(props.question, "answer");
+                  askOnce(props.question, "answer");
                 }}
               >
                 <label className="field">
@@ -205,13 +322,32 @@ export function DocumentWorkspace(props: {
                     onChange={(event) => props.setQuestion(event.target.value)}
                     maxLength={2000}
                     disabled={busy}
-                    placeholder="Ask anything about this document..."
+                    placeholder={
+                      isMultiDocument
+                        ? "Ask anything across the selected documents..."
+                        : "Ask anything about this document..."
+                    }
                   />
                 </label>
                 <div className="doc-question-footer">
                   <span className="field-hint">
                     Summaries cover the full document. Answers include relevant page references.
                   </span>
+                  <label className="diagnostics-enable-option">
+                    <input
+                      type="checkbox"
+                      checked={captureDetails || props.detailedCaptureMode === "always" || props.detailedCaptureMode === "next"}
+                      disabled={busy || props.detailedCaptureMode === "always" || props.detailedCaptureMode === "next"}
+                      onChange={(event) => setCaptureDetails(event.target.checked)}
+                    />
+                    <span>
+                      {props.detailedCaptureMode === "always"
+                        ? "Detailed execution capture enabled globally (Settings)"
+                        : props.detailedCaptureMode === "next"
+                          ? "Detailed execution capture armed for next run (Settings)"
+                          : "Capture detailed execution for next run (Q&A or Summary)"}
+                    </span>
+                  </label>
                   <button
                     type="submit"
                     className="btn btn-primary"
@@ -269,7 +405,7 @@ export function DocumentWorkspace(props: {
                   <div className="claims-stack">
                     {props.answer.claims.map((claim, idx) => (
                       <article className="claim-block" key={`${idx}-${claim.text.slice(0, 24)}`}>
-                        <p className="claim-text">{claim.text}</p>
+                        <MarkdownContent content={claim.text} />
                       </article>
                     ))}
                   </div>
@@ -289,17 +425,29 @@ export function DocumentWorkspace(props: {
                         countLabel={`${uniqueCitations.length} page reference${uniqueCitations.length === 1 ? "" : "s"}`}
                       >
                         <div className="citations-grid">
-                          {uniqueCitations.map((citation) => (
-                            <details className="citation-chip" key={citation.evidence_id}>
-                              <summary>
-                                <span className="mono">Page {citation.page_number}</span>
-                                <span className="mono muted-text">
-                                  View source excerpt ({citation.excerpt.length.toLocaleString()} chars)
-                                </span>
-                              </summary>
-                              <blockquote>{citation.excerpt}</blockquote>
-                            </details>
-                          ))}
+                          {uniqueCitations.map((citation) => {
+                            const docLabel =
+                              citation.document_name ??
+                              docById.get(citation.document_id)?.filename ??
+                              citation.document_id;
+                            return (
+                              <details className="citation-chip" key={citation.evidence_id}>
+                                <summary>
+                                  <span className="citation-source-meta">
+                                    <strong className="citation-doc-name">{docLabel}</strong>
+                                    <span className="mono">Page {citation.page_number}</span>
+                                    {citation.section && (
+                                      <span className="citation-section-badge">{citation.section}</span>
+                                    )}
+                                  </span>
+                                  <span className="mono muted-text">
+                                    View source excerpt ({citation.excerpt.length.toLocaleString()} chars)
+                                  </span>
+                                </summary>
+                                <blockquote>{citation.excerpt}</blockquote>
+                              </details>
+                            );
+                          })}
                         </div>
                       </EvidenceAccordion>
                     );

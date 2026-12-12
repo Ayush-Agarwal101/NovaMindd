@@ -3,6 +3,7 @@ import { api, ApiRequestError } from "../api/client";
 import type {
   CodingOperation,
   CodingResult,
+  DetailedCaptureMode,
   ModelTrace,
   PlatformModels,
   SessionExecutionRecord,
@@ -29,6 +30,7 @@ import {
 } from "../components/Icons";
 import { ModelTracePanel } from "../components/ModelTracePanel";
 import { StageStatusBadge } from "../components/StatusBadge";
+import type { ConfirmRequest } from "../components/ConfirmDialog";
 
 const CODE_FORMATS = [
   { label: "Python", extension: "py", mime: "text/x-python;charset=utf-8" },
@@ -52,7 +54,10 @@ export function CodingWorkspace({
   inputFiles,
   setInputFiles,
   platformModels,
+  detailedCaptureMode = "off",
+  onCaptureConsumed,
   onRecordSession,
+  onRequestConfirm,
 }: {
   incomingCode: string;
   incomingTask: string;
@@ -60,7 +65,10 @@ export function CodingWorkspace({
   inputFiles: File[];
   setInputFiles: (files: File[]) => void;
   platformModels: PlatformModels | null;
+  detailedCaptureMode?: DetailedCaptureMode;
+  onCaptureConsumed?: () => void;
   onRecordSession: (record: Omit<SessionExecutionRecord, "id" | "timestamp">) => void;
+  onRequestConfirm: (request: ConfirmRequest) => void;
 }) {
   const [code, setCode] = useState("");
   const [task, setTask] = useState("");
@@ -70,6 +78,7 @@ export function CodingWorkspace({
   const [errorTrace, setErrorTrace] = useState<ModelTrace[]>([]);
   const [result, setResult] = useState<CodingResult | null>(null);
   const [copied, setCopied] = useState(false);
+  const [captureDetails, setCaptureDetails] = useState(false);
   const [sourceFormat, setSourceFormat] =
     useState<(typeof CODE_FORMATS)[number]["extension"]>("py");
 
@@ -120,7 +129,7 @@ export function CodingWorkspace({
     setInputFiles(inputFiles.filter((file) => file.name !== filename));
   }
 
-  async function submit(operation: CodingOperation) {
+  function submit(operation: CodingOperation) {
     if ((operation === "execute" || operation === "analyze") && !code.trim()) {
       return;
     }
@@ -128,6 +137,29 @@ export function CodingWorkspace({
       return;
     }
 
+    const capture = captureDetails;
+    setCaptureDetails(false);
+
+    if (operation === "execute") {
+      onRequestConfirm({
+        title: "Approve Python execution?",
+        description:
+          "The current code will run in the isolated, network-disabled Python sandbox. The backend will issue a one-use approval bound to this exact code and input set.",
+        detail: `${code.length.toLocaleString()} code characters · ${inputFiles.length} input file(s)`,
+        confirmLabel: "Approve & Execute",
+        tone: "danger",
+        onConfirm: () => performTask(operation, true, capture),
+      });
+      return;
+    }
+    void performTask(operation, false, capture);
+  }
+
+  async function performTask(
+    operation: CodingOperation,
+    approveExecution = false,
+    capture = false,
+  ) {
     setBusyOp(operation);
     setError("");
     setErrorTrace([]);
@@ -137,7 +169,25 @@ export function CodingWorkspace({
         operation !== "analyze" && inputFiles.length > 0
           ? await encodeCodingFiles(inputFiles)
           : undefined;
-      const response = await api.runCodingTask(operation, code, task, encodedFiles);
+      let approvalId: string | undefined;
+      if (approveExecution) {
+        const approval = await api.requestCodingExecutionApproval(
+          code,
+          task,
+          encodedFiles,
+          capture,
+        );
+        await api.approve(approval.approval_id);
+        approvalId = approval.approval_id;
+      }
+      const response = await api.runCodingTask(
+        operation,
+        code,
+        task,
+        encodedFiles,
+        approvalId,
+        capture,
+      );
       setResult(response);
 
       if (operation === "analyze") {
@@ -170,7 +220,7 @@ export function CodingWorkspace({
               : response.model_id
                 ? `Local model ${response.model_id} · ${response.status}`
                 : response.status,
-        request_id: response.model_trace[0]?.request_id ?? null,
+        request_id: response.execution_id ?? response.model_trace[0]?.request_id ?? null,
         model_trace: response.model_trace,
       });
     } catch (cause) {
@@ -189,6 +239,7 @@ export function CodingWorkspace({
       });
     } finally {
       setBusyOp("");
+      onCaptureConsumed?.();
     }
   }
 
@@ -352,6 +403,21 @@ export function CodingWorkspace({
             </label>
             <div className="model-ops-bar">
               <span className="meta-label">Local Coding Model Actions (never auto-executed)</span>
+              <label className="diagnostics-enable-option">
+                <input
+                  type="checkbox"
+                  checked={captureDetails || detailedCaptureMode === "always" || detailedCaptureMode === "next"}
+                  disabled={busy || detailedCaptureMode === "always" || detailedCaptureMode === "next"}
+                  onChange={(event) => setCaptureDetails(event.target.checked)}
+                />
+                <span>
+                  {detailedCaptureMode === "always"
+                    ? "Detailed execution capture enabled globally (Settings)"
+                    : detailedCaptureMode === "next"
+                      ? "Detailed execution capture armed for next run (Settings)"
+                      : "Capture detailed execution for next run (Generate, Review, Analyze or Execute)"}
+                </span>
+              </label>
               <div className="model-ops-buttons">
                 {(["generate", "explain", "review"] as const).map((op) => (
                   <button

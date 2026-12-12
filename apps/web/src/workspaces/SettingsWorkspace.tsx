@@ -2,6 +2,7 @@ import { useEffect, useState, type FormEvent } from "react";
 import { api } from "../api/client";
 import type {
   ConnectionState,
+  DetailedCaptureMode,
   InternetAvailability,
   NetworkLinkState,
   PipelineId,
@@ -37,7 +38,7 @@ function permissionState(value?: boolean): ConnectionState {
 
 function permissionText(value?: boolean): string {
   if (value === undefined) return "Checking";
-  return value ? "Enabled" : "Disabled (Deny-Only)";
+  return value ? "Enabled" : "Disabled";
 }
 
 const CAPABILITY_BY_PIPELINE: Record<PipelineId, string> = {
@@ -53,6 +54,8 @@ export function SettingsWorkspace({
   networkConnection,
   internetState,
   runtimeSnapshot,
+  detailedCaptureMode,
+  onCaptureModeChange,
   onRefresh,
   onRefreshRuntime,
   onNavigate,
@@ -62,6 +65,8 @@ export function SettingsWorkspace({
   networkConnection: NetworkLinkState;
   internetState: InternetAvailability;
   runtimeSnapshot: RuntimeSnapshot | null;
+  detailedCaptureMode: DetailedCaptureMode;
+  onCaptureModeChange: (mode: DetailedCaptureMode) => void;
   onRefresh: () => Promise<void>;
   onRefreshRuntime: () => void;
   onNavigate: (workspace: WorkspaceId) => void;
@@ -81,6 +86,22 @@ export function SettingsWorkspace({
   const [resourceBusy, setResourceBusy] = useState(false);
   const [resourceError, setResourceError] = useState("");
   const [resourceMessage, setResourceMessage] = useState("");
+  const [networkBusy, setNetworkBusy] = useState(false);
+  const [networkError, setNetworkError] = useState("");
+  const [networkMessage, setNetworkMessage] = useState("");
+  const [networkAllowed, setNetworkAllowed] = useState<boolean | null>(null);
+  const [captureMode, setCaptureMode] = useState<DetailedCaptureMode>(detailedCaptureMode);
+  const [captureBusy, setCaptureBusy] = useState(false);
+  const [captureError, setCaptureError] = useState("");
+  const [captureMessage, setCaptureMessage] = useState("");
+
+  useEffect(() => {
+    setCaptureMode(detailedCaptureMode);
+  }, [detailedCaptureMode]);
+
+  useEffect(() => {
+    setNetworkAllowed(status?.network_permissions.allow_internet ?? null);
+  }, [status?.network_permissions.allow_internet]);
 
   useEffect(() => {
     let active = true;
@@ -138,11 +159,39 @@ export function SettingsWorkspace({
     try {
       const updated = await api.updateDiagnosticsSettings(diagnosticsEnabled, diagnosticsRetention);
       setDiagnosticSettings(updated);
-      setDiagnosticsMessage(updated.enabled ? "Diagnostic logging enabled." : "Diagnostic logging disabled.");
+      setDiagnosticsEnabled(updated.enabled);
+      setDiagnosticsRetention(updated.retention_hours);
+      setDiagnosticsMessage(
+        updated.enabled ? "Operational diagnostics enabled." : "Operational diagnostics disabled.",
+      );
     } catch (cause) {
       setDiagnosticsError(cause instanceof Error ? cause.message : "Diagnostic settings could not be saved.");
     } finally {
       setDiagnosticsBusy(false);
+    }
+  }
+
+  async function saveDetailedCaptureMode() {
+    setCaptureBusy(true);
+    setCaptureError("");
+    setCaptureMessage("");
+    try {
+      const updated = await api.updateDetailedCaptureSettings(captureMode);
+      setCaptureMode(updated.mode);
+      onCaptureModeChange(updated.mode);
+      setCaptureMessage(
+        updated.mode === "next"
+          ? "Detailed execution capture armed for the next supported execution."
+          : updated.mode === "always"
+            ? "Detailed execution capture enabled until turned off."
+            : "Detailed execution capture turned off.",
+      );
+    } catch (cause) {
+      setCaptureError(
+        cause instanceof Error ? cause.message : "Detailed capture setting could not be saved.",
+      );
+    } finally {
+      setCaptureBusy(false);
     }
   }
 
@@ -163,6 +212,22 @@ export function SettingsWorkspace({
     }
   }
 
+  async function handleInternetAccessChange(allowInternet: boolean) {
+    setNetworkBusy(true);
+    setNetworkError("");
+    setNetworkMessage("");
+    try {
+      const updated = await api.updateInternetAccess(allowInternet);
+      setNetworkAllowed(updated.permissions.allow_internet);
+      await onRefresh();
+      setNetworkMessage(`Application Internet access ${allowInternet ? "enabled" : "disabled"}.`);
+    } catch (cause) {
+      setNetworkError(cause instanceof Error ? cause.message : "Internet access setting could not be saved.");
+    } finally {
+      setNetworkBusy(false);
+    }
+  }
+
   async function downloadDiagnostics() {
     setDiagnosticsBusy(true);
     setDiagnosticsError("");
@@ -171,7 +236,7 @@ export function SettingsWorkspace({
       const url = URL.createObjectURL(blob);
       const anchor = document.createElement("a");
       anchor.href = url;
-      anchor.download = "sovereign-diagnostics.jsonl";
+      anchor.download = "sovereign-diagnostics.json";
       anchor.click();
       window.setTimeout(() => URL.revokeObjectURL(url), 1000);
     } catch (cause) {
@@ -203,7 +268,7 @@ export function SettingsWorkspace({
     { id: "set-models", label: "Models & Defaults" },
     { id: "set-resources", label: "Inference Resources" },
     { id: "set-network", label: "Network & Privacy" },
-    { id: "set-diagnostics", label: "Diagnostics" },
+    { id: "set-diagnostics", label: "Operational Diagnostics" },
     { id: "set-execution", label: "Execution Environment" },
     { id: "set-status", label: "System Status" },
   ];
@@ -494,21 +559,30 @@ export function SettingsWorkspace({
           </div>
           <span className="badge badge-neutral">
             <IconLock size={11} />
-            <span>Deny-only controls</span>
+            <span>Application egress policy</span>
           </span>
         </div>
 
         <div className="status-rows">
           <div className="status-row-item">
             <div>
-              <strong>General Internet Access</strong>
+              <strong>Allow Internet Access</strong>
               <p>
-                Disabled by policy. Configurable outbound access is not available in this release.
+                Controls remote HTTPS requests made by the configured Ollama provider. Local loopback Ollama remains available either way.
               </p>
             </div>
+            <label className="settings-network-toggle">
+              <span className="sr-only">Allow Internet Access</span>
+              <input
+                type="checkbox"
+                checked={networkAllowed ?? false}
+                disabled={networkBusy || networkAllowed === null}
+                onChange={(event) => void handleInternetAccessChange(event.target.checked)}
+              />
+            </label>
             <StatusPill
-              state={permissionState(status?.network_permissions.allow_internet)}
-              label={permissionText(status?.network_permissions.allow_internet)}
+              state={permissionState(networkAllowed ?? undefined)}
+              label={permissionText(networkAllowed ?? undefined)}
             />
           </div>
           <div className="status-row-item">
@@ -538,23 +612,29 @@ export function SettingsWorkspace({
             />
           </div>
         </div>
+        {networkError && <div className="notice-banner notice-danger" role="alert">{networkError}</div>}
+        {networkMessage && <div className="notice-banner notice-success" role="status">{networkMessage}</div>}
+        <p className="field-hint">
+          Application-level outbound HTTP control only, not a host firewall. Coding workers remain network-isolated, model downloads are unavailable, and traffic from Ollama itself or other host processes is outside this setting.
+        </p>
       </section>
 
-      {/* Pipeline Diagnostics */}
+      {/* Operational Diagnostics */}
       <section id="set-diagnostics" className="panel-section settings-block">
         <div className="section-head">
           <div>
-            <span className="eyebrow-label">Diagnostics</span>
-            <h3>Temporary pipeline diagnostics</h3>
+            <span className="eyebrow-label">Operational Diagnostics</span>
+            <h3>Operational pipeline diagnostics</h3>
           </div>
           <span className={`badge ${diagnosticSettings?.enabled ? "badge-warning" : "badge-neutral"}`}>
             {diagnosticSettings?.enabled ? "Enabled" : "Off"}
           </span>
         </div>
         <p className="field-hint">
-          Off by default. When enabled, records execution-linked citation IDs, source-reference
-          validation outcomes and rejection reasons. Document contents, prompts, full model responses
-          and credentials are excluded.
+          Off by default. When enabled, collects metadata-only pipeline events locally: stage names,
+          durations, statuses, item counts, model IDs, error codes and citation/source-reference
+          validation outcomes. Prompts, document text, images and full model responses are never
+          included.
         </p>
         <div className="settings-diagnostic-controls">
           <label className="diagnostics-enable-option">
@@ -564,7 +644,7 @@ export function SettingsWorkspace({
               disabled={diagnosticsBusy}
               onChange={(event) => setDiagnosticsEnabled(event.target.checked)}
             />
-            <span>Enable diagnostic logging</span>
+            <span>Enable operational diagnostics (metadata only)</span>
           </label>
           <label className="field">
             <span className="field-label">Log retention</span>
@@ -602,7 +682,78 @@ export function SettingsWorkspace({
         </div>
         {diagnosticsError && <div className="notice-banner notice-danger" role="alert"><IconAlert size={14} /><span>{diagnosticsError}</span></div>}
         {diagnosticsMessage && <div className="notice-banner notice-success" role="status">{diagnosticsMessage}</div>}
-        <p className="field-hint">Stored locally for this account. Logs are automatically removed after the selected retention period.</p>
+        <p className="field-hint">
+          Stored locally for this account and automatically removed after the selected retention
+          period. For prompts, extracted text and raw model responses, use{" "}
+          <strong>Capture Detailed Execution</strong> below or the per-run checkbox in each workspace.
+        </p>
+      </section>
+
+      {/* Capture Detailed Execution */}
+      <section id="set-detailed-capture" className="panel-section settings-block">
+        <div className="section-head">
+          <div>
+            <span className="eyebrow-label">Detailed Execution Capture</span>
+            <h3>Capture Detailed Execution</h3>
+          </div>
+          <span
+            className={`badge ${
+              detailedCaptureMode === "always"
+                ? "badge-warning"
+                : detailedCaptureMode === "next"
+                  ? "badge-info"
+                  : "badge-neutral"
+            }`}
+          >
+            {detailedCaptureMode === "always"
+              ? "Enabled"
+              : detailedCaptureMode === "next"
+                ? "Armed (next execution)"
+                : "Off"}
+          </span>
+        </div>
+        <p className="field-hint">
+          Off by default. When enabled, captures prompts, extracted text, OCR output, retrieved
+          evidence, raw model responses and parsed/validated outputs locally in isolated per-account
+          storage for inspection in Execution &amp; Trace.
+        </p>
+        <div className="settings-diagnostic-controls">
+          <label className="field">
+            <span className="field-label">Capture mode</span>
+            <select
+              className="select"
+              aria-label="Capture Detailed Execution mode"
+              value={captureMode}
+              disabled={captureBusy}
+              onChange={(event) => setCaptureMode(event.target.value as DetailedCaptureMode)}
+            >
+              <option value="off">Off (use per-run checkbox only)</option>
+              <option value="next">Temporary Enable (next execution only)</option>
+              <option value="always">Enable (until turned off)</option>
+            </select>
+          </label>
+          <div className="workflow-code-btn-group">
+            <button
+              type="button"
+              className="btn btn-primary btn-sm"
+              disabled={captureBusy}
+              onClick={() => void saveDetailedCaptureMode()}
+            >
+              {captureBusy ? "Saving…" : "Save Capture Mode"}
+            </button>
+          </div>
+        </div>
+        {captureError && (
+          <div className="notice-banner notice-danger" role="alert">
+            <IconAlert size={14} />
+            <span>{captureError}</span>
+          </div>
+        )}
+        {captureMessage && (
+          <div className="notice-banner notice-success" role="status">
+            <span>{captureMessage}</span>
+          </div>
+        )}
       </section>
 
       {/* Execution Environment */}
@@ -641,15 +792,14 @@ export function SettingsWorkspace({
           </div>
           <div className="status-row-item">
             <div>
-              <strong>Host Egress Enforcement</strong>
+              <strong>Application Egress Enforcement</strong>
               <p>
-                Host-wide API firewall / egress enforcement is not configured by this application.
-                Isolated sandbox workers retain their configured no-network profiles.
+                The Ollama HTTP client checks the current permission before remote HTTPS requests. This does not control unrelated host processes.
               </p>
             </div>
             <StatusPill
               state={
-                status?.egress_enforcement === "enforced"
+                status?.egress_enforcement === "application_guarded"
                   ? "connected"
                   : status
                     ? "unavailable"
@@ -657,8 +807,8 @@ export function SettingsWorkspace({
               }
               label={
                 status
-                  ? status.egress_enforcement === "unavailable"
-                    ? "Not configured"
+                  ? status.egress_enforcement === "application_guarded"
+                    ? "Application guarded"
                     : status.egress_enforcement
                   : "Checking"
               }

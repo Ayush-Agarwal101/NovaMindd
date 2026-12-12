@@ -589,6 +589,73 @@ class ModelRouter:
             "vision", analysis, prompt, response_schema, image_bytes=image_bytes
         )
 
+    async def embed(
+        self,
+        inputs: Sequence[str],
+        *,
+        model_id: str | None = None,
+    ) -> tuple[list[list[float]], str]:
+        """Select and admit an embedding model from the registry, then generate vectors."""
+        embed_fn = getattr(self.provider, "embed", None)
+        if not callable(embed_fn):
+            raise ProviderError(
+                "embedding_model_unavailable", "The local embedding model is unavailable."
+            )
+        analysis = TaskAnalysis(
+            categories=frozenset(),
+            required_capabilities=frozenset({EMBEDDING_CAPABILITY}),
+            latency_tier=LatencyTier.BATCH,
+            local_only=True,
+        )
+        permitted = frozenset({model_id}) if model_id else self.permitted_model_ids
+        async with _router_execution_lock:
+            installed = frozenset(await self.provider.list_installed_models())
+            selected, _, _, _ = await self._admit_model(analysis, installed, permitted)
+            vectors = await embed_fn(inputs, model=selected.model_id)
+            return vectors, selected.model_id
+
+    async def _admit_model(
+        self,
+        analysis: TaskAnalysis,
+        installed_models: frozenset[str],
+        permitted: frozenset[str] | None,
+    ) -> tuple[ModelManifest, dict[str, int | None], RuntimeSnapshot, datetime]:
+        resident = await self._read_residency()
+        resident_checked_at = datetime.now(UTC)
+        runtime = await self._runtime_snapshot(installed_models, resident, permitted)
+        try:
+            selected = select_model(analysis, self.registry, runtime)
+        except ProviderError as admission_error:
+            if (
+                admission_error.code != "no_eligible_model"
+                or "resource_limit" not in admission_error.diagnostics
+            ):
+                raise
+            selected, resident = await self._reclaim_idle_models(
+                analysis,
+                installed_models,
+                resident,
+                permitted,
+                admission_error,
+            )
+            resident_checked_at = datetime.now(UTC)
+            runtime = await self._runtime_snapshot(installed_models, resident, permitted)
+            if selected.model_id not in resident:
+                load_model = getattr(self.provider, "load_model", None)
+                unload_model = getattr(self.provider, "unload_model", None)
+                if not callable(load_model) or not callable(unload_model):
+                    raise admission_error
+                await load_model(selected.model_id)
+                resident = await self._read_residency()
+                resident_checked_at = datetime.now(UTC)
+                runtime = await self._runtime_snapshot(installed_models, resident, permitted)
+                try:
+                    selected = select_model(analysis, self.registry, runtime)
+                except ProviderError:
+                    await unload_model(selected.model_id)
+                    raise admission_error
+        return selected, resident, runtime, resident_checked_at
+
     async def _generate_routed(
         self,
         pipeline: Literal["document", "vision", "reasoning", "coding"],
@@ -636,52 +703,13 @@ class ModelRouter:
                     "model_default_unconfigured",
                     f"No default model is configured for {pipeline}.",
                 )
-            installed = await self.provider.list_installed_models()
-            resident = await self._read_residency()
-            resident_checked_at = datetime.now(UTC)
-            installed_models = frozenset(installed)
+            installed_models = frozenset(await self.provider.list_installed_models())
             permitted = (
                 frozenset({configured_default}) if configured_default else self.permitted_model_ids
             )
-            runtime = await self._runtime_snapshot(installed_models, resident, permitted)
-            try:
-                selected = select_model(analysis, self.registry, runtime)
-            except ProviderError as admission_error:
-                if (
-                    admission_error.code != "no_eligible_model"
-                    or "resource_limit" not in admission_error.diagnostics
-                ):
-                    raise
-                selected, resident = await self._reclaim_idle_models(
-                    analysis,
-                    installed_models,
-                    resident,
-                    permitted,
-                    admission_error,
-                )
-                resident_checked_at = datetime.now(UTC)
-                runtime = await self._runtime_snapshot(installed_models, resident, permitted)
-                if selected.model_id not in resident:
-                    load_model = getattr(self.provider, "load_model", None)
-                    unload_model = getattr(self.provider, "unload_model", None)
-                    if not callable(load_model) or not callable(unload_model):
-                        raise admission_error
-                    await load_model(selected.model_id)
-                    resident = await self._read_residency()
-                    resident_checked_at = datetime.now(UTC)
-                    runtime = await self._runtime_snapshot(
-                        installed_models, resident, permitted
-                    )
-                    try:
-                        selected = select_model(
-                            analysis,
-                            self.registry,
-                            runtime,
-                        )
-                    except ProviderError:
-                        # The explicit load must not leave an over-budget model resident.
-                        await unload_model(selected.model_id)
-                        raise admission_error
+            selected, resident, runtime, resident_checked_at = await self._admit_model(
+                analysis, installed_models, permitted
+            )
             if image_bytes is not None:
                 image_sizes = (
                     [len(image_bytes)]

@@ -12,6 +12,8 @@ from core.inference.provider import OllamaProvider, ProviderError
 
 
 def test_configuration_rejects_non_loopback_inference_endpoints(tmp_path) -> None:
+    remote = Settings(data_dir=tmp_path / "remote", ollama_base_url="https://example.com:11434")
+    assert remote.ollama_base_url == "https://example.com:11434"
     with pytest.raises(ValidationError):
         Settings(data_dir=tmp_path / "data", ollama_base_url="http://example.com:11434")
     with pytest.raises(ValidationError):
@@ -231,6 +233,49 @@ def test_provider_constructor_independently_rejects_non_loopback_or_non_origin_u
 ) -> None:
     with pytest.raises(ValueError):
         OllamaProvider(url, "qwen2.5:3b")
+
+
+def test_remote_provider_is_blocked_until_live_permission_is_enabled() -> None:
+    requests: list[httpx.Request] = []
+    allowed = False
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        return httpx.Response(
+            200,
+            json={"message": {"content": '{"ok":true}'}, "done": True},
+        )
+
+    provider = OllamaProvider(
+        "https://models.example.test",
+        "model",
+        transport=httpx.MockTransport(respond),
+        internet_access_allowed=lambda: allowed,
+    )
+    with pytest.raises(ProviderError) as blocked:
+        asyncio.run(provider.generate("prompt", {"type": "object"}))
+    assert blocked.value.code == "network_access_disabled"
+    assert requests == []
+
+    allowed = True
+    assert asyncio.run(provider.generate("prompt", {"type": "object"})) == '{"ok":true}'
+    assert len(requests) == 1
+    assert requests[0].url.scheme == "https"
+
+
+def test_loopback_provider_ignores_internet_permission() -> None:
+    provider = OllamaProvider(
+        "http://127.0.0.1:11434",
+        "model",
+        transport=httpx.MockTransport(
+            lambda _request: httpx.Response(
+                200,
+                json={"message": {"content": '{"ok":true}'}, "done": True},
+            )
+        ),
+        internet_access_allowed=lambda: False,
+    )
+    assert asyncio.run(provider.generate("prompt", {"type": "object"})) == '{"ok":true}'
 
 
 def test_ollama_adapter_does_not_follow_redirects_or_hide_provider_failures() -> None:

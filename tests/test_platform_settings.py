@@ -133,17 +133,21 @@ def test_resource_settings_allow_unknown_gpu_but_report_no_effective_capacity(
 
 @pytest.mark.parametrize(
     "permission",
-    ["allow_internet", "allow_model_downloads", "allow_python_package_install"],
+    ["allow_model_downloads", "allow_python_package_install"],
 )
-def test_outbound_permissions_cannot_be_enabled_without_enforcement(permission: str) -> None:
-    with pytest.raises(ValidationError, match="cannot be enabled"):
+def test_unimplemented_network_operations_cannot_be_enabled(permission: str) -> None:
+    with pytest.raises(ValidationError, match="not implemented"):
         PlatformSettings(**{permission: True})
+
+
+def test_application_internet_permission_is_a_live_platform_setting() -> None:
+    assert PlatformSettings(allow_internet=True).allow_internet is True
 
 
 def test_invalid_persisted_settings_fail_closed(tmp_path: Path) -> None:
     path = tmp_path / "private" / "platform-settings.json"
     path.parent.mkdir(mode=0o700)
-    path.write_text(json.dumps({"allow_internet": True}), encoding="utf-8")
+    path.write_text(json.dumps({"allow_model_downloads": True}), encoding="utf-8")
     os.chmod(path, 0o600)
     with pytest.raises(RuntimeError, match="invalid; refusing"):
         PlatformSettingsStore(path).read()
@@ -227,7 +231,7 @@ def test_platform_status_and_model_inventory_are_independently_reported(
     assert body["internet_connectivity"]["source"] == (
         "NetworkManager host connectivity classification"
     )
-    assert body["egress_enforcement"] == "unavailable"
+    assert body["egress_enforcement"] == "application_guarded"
     assert body["network_connection"] == {
         "state": "connected_ethernet",
         "source": "NetworkManager device type and link state",
@@ -320,7 +324,7 @@ def test_connectivity_endpoint_preserves_unknown_when_networkmanager_is_unavaila
     assert response.json()["internet_connectivity"] == "unknown"
 
 
-def test_network_permission_enable_fails_closed_and_is_audited(tmp_path: Path) -> None:
+def test_network_permission_enable_is_persisted_and_audited(tmp_path: Path) -> None:
     settings = Settings(data_dir=tmp_path / "private")
     app = create_app(settings, PlatformProvider(), api_token=TEST_TOKEN)
     with SyncASGITestClient(app) as client:
@@ -333,8 +337,13 @@ def test_network_permission_enable_fails_closed_and_is_audited(tmp_path: Path) -
                 "allow_python_package_install": False,
             },
         )
-    assert response.status_code == 503
-    assert response.json()["error"]["code"] == "egress_enforcement_unavailable"
+        status = client.get("/api/platform/status")
+    assert response.status_code == 200
+    assert response.json()["permissions"]["allow_internet"] is True
+    assert response.json()["enforcement"] == "application_guarded"
+    assert status.json()["network_permissions"]["allow_internet"] is True
+    assert status.json()["egress_enforcement"] == "application_guarded"
+    assert status.json()["internet_permission"]["state"] == "allowed"
     events = [
         json.loads(line)
         for line in (settings.data_dir / "audit" / "events.jsonl").read_text().splitlines()
@@ -344,10 +353,10 @@ def test_network_permission_enable_fails_closed_and_is_audited(tmp_path: Path) -
         for event in events
     )
     assert any(
-        event["action"] == "platform.network-permission" and event["outcome"] == "denied"
+        event["action"] == "platform.network-permission" and event["outcome"] == "allowed"
         for event in events
     )
-    assert not (settings.data_dir / "platform-settings.json").exists()
+    assert PlatformSettingsStore(settings.data_dir / "platform-settings.json").read().allow_internet
 
 
 def test_pipeline_default_is_persisted_only_after_capability_install_and_budget_checks(

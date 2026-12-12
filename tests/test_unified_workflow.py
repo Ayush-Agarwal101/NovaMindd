@@ -1081,6 +1081,7 @@ def test_unified_reasoning_accepts_valid_document_response_and_receives_context(
     assert reasoning_input["allowed_sources"][0]["page_number"] == 1
     assert "Revenue rose 12 percent" in reasoning_input["allowed_sources"][0]["description"]
     assert "when the result relies on specific upstream evidence" in provider.reasoning_prompt
+    assert "clean, concise Markdown" in provider.reasoning_prompt
     assert canonical_id in provider.reasoning_prompt
     actual_source_ref = result["stages"][0]["output"][0]["claims"][0]["citations"][0]["evidence_id"]
     assert actual_source_ref not in provider.reasoning_prompt
@@ -1221,9 +1222,25 @@ def test_enabled_diagnostics_capture_source_reference_validation_without_content
         "reasoning_source_reference_invalid"
     )
     assert downloaded.status_code == 200
-    events = [json.loads(line) for line in downloaded.content.splitlines()]
-    assert saved_settings.json()["event_count"] == 4
-    document_answer_event, document_event, reasoning_event, failure_event = events
+    events = downloaded.json()["events"]
+    assert saved_settings.json()["event_count"] == len(events)
+    document_answer_event = next(
+        event for event in events if event["event_type"] == "document_answer_validation"
+    )
+    document_event = next(
+        event
+        for event in events
+        if event["event_type"] == "source_reference_validation" and event["stage_id"] == "stage-1"
+    )
+    reasoning_event = next(
+        event
+        for event in events
+        if event["event_type"] == "source_reference_validation" and event["stage_id"] == "stage-2"
+    )
+    failure_event = next(
+        event for event in events if event["event_type"] == "stage_failure"
+    )
+    assert any(event["event_type"] == "operational_stage" for event in events)
     assert document_answer_event["event_type"] == "document_answer_validation"
     assert document_answer_event["model_output_shape"] == "claims"
     assert document_answer_event["validation_outcome"] == "passed"
@@ -1368,7 +1385,7 @@ def test_document_claims_without_valid_citations_fail_and_log_safe_diagnostics(t
     assert execution["stages"][0]["error_code"] == "workflow_document_citation_invalid"
     assert "claim text without citations" in execution["stages"][0]["error_message"]
     assert execution["stages"][1]["status"] == "skipped"
-    diagnostic_events = [json.loads(line) for line in logs.content.splitlines()]
+    diagnostic_events = logs.json()["events"]
     answer_event = next(
         event
         for event in diagnostic_events

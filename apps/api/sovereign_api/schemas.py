@@ -22,6 +22,15 @@ class QuestionRequest(BaseModel):
     model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
 
     question: str = Field(min_length=3, max_length=4000)
+    capture_details: bool = False
+
+
+class MultiDocumentQuestionRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+
+    document_ids: list[UUID] = Field(min_length=1, max_length=8)
+    question: str = Field(min_length=3, max_length=4000)
+    capture_details: bool = False
 
 
 class PipelineModelSelection(BaseModel):
@@ -87,6 +96,7 @@ class VisionAnalysisResponse(BaseModel):
     observations: list[dict[str, str | None]] = Field(max_length=20)
     ambiguities: list[str] = Field(max_length=10)
     model_trace: list[ModelInferenceTrace] = Field(default_factory=list, max_length=128)
+    execution_id: str | None = None
 
 
 class VisionAnalysisBatchResponse(BaseModel):
@@ -102,6 +112,7 @@ class VisionAnalysisBatchResponse(BaseModel):
     unresolved_information: list[JointVisionUnresolvedResult] = Field(
         default_factory=list, max_length=12
     )
+    execution_id: str | None = None
 
 
 class CodingTaskRequest(CodingRequest):
@@ -110,6 +121,12 @@ class CodingTaskRequest(CodingRequest):
 
 class CodingTaskResponse(CodingResponse):
     pass
+
+
+class CodingExecutionApprovalResponse(BaseModel):
+    approval_id: UUID
+    code_sha256: str = Field(pattern=r"^[a-f0-9]{64}$")
+    expires_in_seconds: int = Field(ge=1, le=300)
 
 
 class ClaimDraft(BaseModel):
@@ -128,7 +145,9 @@ class AnswerDraft(BaseModel):
 class Citation(BaseModel):
     evidence_id: str
     document_id: UUID
+    document_name: str | None = None
     page_number: int = Field(ge=1)
+    section: str | None = None
     excerpt: str
 
 
@@ -142,6 +161,7 @@ class AnswerResponse(BaseModel):
     claims: list[AnswerClaim]
     message: str | None = None
     model_trace: list[ModelInferenceTrace] = Field(default_factory=list, max_length=128)
+    execution_id: str | None = None
 
 
 class IndustrialWorkflowResponse(BaseModel):
@@ -158,6 +178,7 @@ class IndustrialWorkflowResponse(BaseModel):
     stages: list[IndustrialWorkflowStage] = Field(min_length=4, max_length=4)
     inference_trace: list[ModelInferenceTrace] = Field(default_factory=list, max_length=128)
     execution_trace: list[PipelineExecutionTrace] = Field(default_factory=list, max_length=4)
+    execution_id: str | None = None
 
 
 class DocumentResponse(BaseModel):
@@ -202,6 +223,12 @@ class DiagnosticsSettingsRequest(BaseModel):
 
     enabled: bool
     retention_hours: Literal[24, 168]
+
+
+class DetailedCaptureSettingsRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    mode: Literal["off", "next", "always"]
 
 
 class ArtifactWorkflowStep(BaseModel):
@@ -249,6 +276,7 @@ class ErrorDetail(BaseModel):
     diagnostics: dict[str, str | int] | None = None
     inference_trace: list[ModelInferenceTrace] = Field(default_factory=list, max_length=128)
     execution_trace: list[PipelineExecutionTrace] = Field(default_factory=list, max_length=4)
+    execution_id: str | None = None
 
 
 class ErrorResponse(BaseModel):

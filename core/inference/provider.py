@@ -7,7 +7,7 @@ import ipaddress
 import time
 from collections.abc import Sequence
 from dataclasses import dataclass
-from typing import Protocol
+from typing import Callable, Protocol
 from urllib.parse import urlsplit
 
 import httpx
@@ -50,7 +50,7 @@ class ModelProvider(Protocol):
 
 
 class OllamaProvider:
-    """Ollama-compatible adapter restricted to a literal loopback endpoint."""
+    """Ollama adapter with local inference always allowed and remote HTTPS policy guarded."""
 
     def __init__(
         self,
@@ -60,6 +60,7 @@ class OllamaProvider:
         transport: httpx.AsyncBaseTransport | None = None,
         coding_timeout_seconds: float | None = None,
         joint_vision_timeout_seconds: float = 240.0,
+        internet_access_allowed: Callable[[], bool] | None = None,
     ) -> None:
         self.base_url = base_url.rstrip("/")
         self.model = model
@@ -69,21 +70,25 @@ class OllamaProvider:
         )
         self.joint_vision_timeout_seconds = joint_vision_timeout_seconds
         self.transport = transport
+        self.internet_access_allowed = internet_access_allowed or (lambda: False)
         parsed = urlsplit(self.base_url)
         try:
             address = ipaddress.ip_address(parsed.hostname or "")
-        except ValueError as exc:
-            raise ValueError("Ollama endpoint must use a literal loopback IP address") from exc
+            is_loopback = address.is_loopback
+        except ValueError:
+            is_loopback = False
         if (
-            parsed.scheme != "http"
-            or not address.is_loopback
+            parsed.scheme not in {"http", "https"}
+            or (is_loopback and parsed.scheme != "http")
+            or (not is_loopback and parsed.scheme != "https")
             or parsed.username
             or parsed.password
             or parsed.path
             or parsed.query
             or parsed.fragment
         ):
-            raise ValueError("Ollama endpoint must be a credential-free loopback HTTP origin")
+            raise ValueError("Ollama endpoint must be a credential-free local HTTP or remote HTTPS origin")
+        self._requires_internet = not is_loopback
         if not model or len(model) > 128 or any(ord(char) < 32 for char in model):
             raise ValueError("Ollama model identifier is invalid")
         if not 1 <= timeout_seconds <= 600:
@@ -105,6 +110,7 @@ class OllamaProvider:
             not isinstance(item, str) or not item or len(item) > 8192 for item in inputs
         ):
             raise ProviderError("embedding_input_invalid", "The local embedding input is invalid.")
+        self._enforce_network_policy()
         try:
             async with httpx.AsyncClient(
                 base_url=self.base_url,
@@ -219,6 +225,7 @@ class OllamaProvider:
                 read=read_timeout_seconds,
             )
         try:
+            self._enforce_network_policy()
             async with httpx.AsyncClient(
                 base_url=self.base_url,
                 timeout=timeout,
@@ -334,6 +341,7 @@ class OllamaProvider:
     async def delete_model(self, model: str) -> None:
         """Remove an installed model through the configured loopback Ollama API."""
         try:
+            self._enforce_network_policy()
             async with httpx.AsyncClient(
                 base_url=self.base_url,
                 timeout=httpx.Timeout(self.timeout_seconds),
@@ -352,6 +360,7 @@ class OllamaProvider:
 
     async def _get_json(self, path: str) -> dict[str, object]:
         try:
+            self._enforce_network_policy()
             async with httpx.AsyncClient(
                 base_url=self.base_url,
                 timeout=httpx.Timeout(self.timeout_seconds),
@@ -374,6 +383,7 @@ class OllamaProvider:
 
     async def _post_json(self, path: str, body: dict[str, object]) -> dict[str, object]:
         try:
+            self._enforce_network_policy()
             async with httpx.AsyncClient(
                 base_url=self.base_url,
                 timeout=httpx.Timeout(self.timeout_seconds),
@@ -397,6 +407,13 @@ class OllamaProvider:
             raise ProviderError(
                 "invalid_response", "Ollama returned an invalid model operation response."
             ) from exc
+
+    def _enforce_network_policy(self) -> None:
+        if self._requires_internet and not self.internet_access_allowed():
+            raise ProviderError(
+                "network_access_disabled",
+                "External inference is blocked by the current Internet access setting.",
+            )
 
 
 def _metrics(

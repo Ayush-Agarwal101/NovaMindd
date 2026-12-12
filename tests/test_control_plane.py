@@ -135,7 +135,7 @@ def test_policy_exception_fails_closed_and_is_recorded(tmp_path: Path) -> None:
 
 def test_audit_size_limit_fails_without_truncating_existing_events(tmp_path: Path) -> None:
     path = tmp_path / "events.jsonl"
-    sink = JsonlAuditSink(path, max_bytes=4096)
+    sink = JsonlAuditSink(path, max_bytes=4096, max_rotated_files=0)
     event = AuditEvent(
         request_id="req-123",
         principal_id="local-service",
@@ -154,6 +154,41 @@ def test_audit_size_limit_fails_without_truncating_existing_events(tmp_path: Pat
         sink.append(event)
 
     assert path.read_bytes() == original
+
+
+def test_audit_sink_rotates_bounded_archives_and_preserves_read_and_clear(tmp_path: Path) -> None:
+    path = tmp_path / "events.jsonl"
+    sink = JsonlAuditSink(path, max_bytes=4096, max_rotated_files=2)
+    for idx in range(30):
+        principal = "user-a" if idx % 2 == 0 else "user-b"
+        sink.append(
+            AuditEvent(
+                request_id=f"req-{idx}",
+                principal_id=principal,
+                action="document.answer",
+                resource_id=f"doc-{idx}",
+                argument_digest="a" * 64,
+                outcome="allowed",
+                policy_version="policy-v1",
+                reason_code="permitted",
+            )
+        )
+
+    assert (tmp_path / "events.jsonl").exists()
+    assert (tmp_path / "events.jsonl.1").exists()
+    assert (tmp_path / "events.jsonl.2").exists()
+    assert not (tmp_path / "events.jsonl.3").exists()
+
+    user_a_events = sink.read_events("user-a", limit=None)
+    assert user_a_events
+    assert [e.request_id for e in user_a_events] == sorted(
+        [e.request_id for e in user_a_events],
+        key=lambda rid: int(rid.split("-")[1]),
+    )
+    removed = sink.clear_principal("user-a")
+    assert removed == len(user_a_events)
+    assert sink.read_events("user-a", limit=None) == []
+    assert sink.read_events("user-b", limit=None)
 
 
 def test_audit_sink_rejects_symlink_target_without_touching_target(tmp_path: Path) -> None:

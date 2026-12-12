@@ -20,8 +20,9 @@ from core.retrieval.search import (
     Evidence,
     _Chunk,
     make_chunks,
+    truncate_at_boundary,
 )
-from core.retrieval.search import retrieve as retrieve_lexical
+from core.retrieval.search import retrieve_many as retrieve_many_lexical
 
 EMBED_BATCH_SIZE = 32
 RRF_K = 60
@@ -88,16 +89,17 @@ class HybridRetriever:
             ]
             for chunk in changed:
                 connection.execute(
-                    "INSERT INTO chunks(document_id, evidence_id, page_number, text, "
-                    "content_hash, embedding) VALUES(?, ?, ?, ?, ?, NULL) "
+                    "INSERT INTO chunks(document_id, evidence_id, page_number, text, section, "
+                    "content_hash, embedding) VALUES(?, ?, ?, ?, ?, ?, NULL) "
                     "ON CONFLICT(document_id, evidence_id) DO UPDATE SET "
                     "page_number=excluded.page_number, text=excluded.text, "
-                    "content_hash=excluded.content_hash, embedding=NULL",
+                    "section=excluded.section, content_hash=excluded.content_hash, embedding=NULL",
                     (
                         document_id,
                         chunk.evidence_id,
                         chunk.page_number,
                         chunk.text,
+                        chunk.section,
                         rows[chunk.evidence_id],
                     ),
                 )
@@ -133,52 +135,82 @@ class HybridRetriever:
         limit: int = MAX_EVIDENCE_ITEMS,
         max_chars: int = MAX_EVIDENCE_CHARS,
     ) -> list[Evidence]:
-        if not 1 <= limit <= MAX_EVIDENCE_ITEMS or max_chars < 1:
+        return await self.retrieve_many(
+            [(document_id, document)],
+            query,
+            limit=limit,
+            max_chars=max_chars,
+        )
+
+    async def retrieve_many(
+        self,
+        documents: Sequence[tuple[str, ParsedPDF]],
+        query: str,
+        *,
+        limit: int = MAX_EVIDENCE_ITEMS,
+        max_chars: int = MAX_EVIDENCE_CHARS,
+    ) -> list[Evidence]:
+        if not documents or not 1 <= limit <= MAX_EVIDENCE_ITEMS or max_chars < 1:
             raise ValueError("Hybrid retrieval result limits are invalid")
+        unique_docs: list[tuple[str, ParsedPDF]] = []
+        seen_docs: set[str] = set()
+        for doc_id, doc in documents:
+            if doc_id not in seen_docs:
+                seen_docs.add(doc_id)
+                unique_docs.append((doc_id, doc))
+
         async with self._lock:
-            try:
-                await self._index_document_locked(document_id, document)
-            except Exception:
-                # The original BM25 implementation remains available if local index I/O fails.
-                pass
-            lexical = retrieve_lexical(
-                document_id,
-                document,
+            for doc_id, doc in unique_docs:
+                try:
+                    await self._index_document_locked(doc_id, doc)
+                except Exception:
+                    # The original BM25 implementation remains available if local index I/O fails.
+                    pass
+            lexical = retrieve_many_lexical(
+                unique_docs,
                 query,
                 limit=self.candidate_limit,
-                max_chars=max_chars,
+                max_chars=max(max_chars, MAX_EVIDENCE_CHARS),
             )
-            chunks = make_chunks(document_id, document)
-            by_id = {chunk.evidence_id: chunk for chunk in chunks}
+            by_id: dict[str, _Chunk] = {}
+            for doc_id, doc in unique_docs:
+                for chunk in make_chunks(doc_id, doc):
+                    by_id[chunk.evidence_id] = chunk
             semantic: list[Evidence] = []
             if self.embed is not None:
                 try:
                     query_vectors = await self.embed([query])
                     _validate_vectors(query_vectors, 1)
                     query_vector = query_vectors[0]
+                    doc_ids = [doc_id for doc_id, _ in unique_docs]
+                    placeholders = ",".join("?" for _ in doc_ids)
                     with self._connection() as connection:
                         rows = connection.execute(
-                            "SELECT evidence_id, page_number, text, embedding FROM chunks "
-                            "WHERE document_id = ? AND embedding IS NOT NULL",
-                            (document_id,),
+                            f"SELECT document_id, evidence_id, page_number, text, section, embedding FROM chunks "
+                            f"WHERE document_id IN ({placeholders}) AND embedding IS NOT NULL",
+                            doc_ids,
                         ).fetchall()
                     scored = [
-                        (score, evidence_id, page_number, text)
-                        for evidence_id, page_number, text, packed in rows
+                        (score, doc_id, evidence_id, page_number, text, section)
+                        for doc_id, evidence_id, page_number, text, section, packed in rows
                         if evidence_id in by_id
                         and (score := _cosine(query_vector, _unpack_vector(packed))) is not None
                         and score > 0
                     ]
-                    scored.sort(key=lambda item: (-item[0], item[1]))
+                    scored.sort(key=lambda item: (-item[0], item[2]))
                     semantic = [
                         Evidence(
                             evidence_id=evidence_id,
-                            document_id=document_id,
+                            document_id=doc_id,
                             page_number=page_number,
                             text=text,
                             score=score,
+                            visual_id=by_id[evidence_id].visual_id,
+                            section=section or by_id[evidence_id].section,
                         )
-                        for score, evidence_id, page_number, text in scored[: self.candidate_limit]
+                        for score, doc_id, evidence_id, page_number, text, section in scored[
+                            : self.candidate_limit
+                        ]
                     ]
                 except Exception:
                     semantic = []
@@ -202,10 +234,22 @@ class HybridRetriever:
                     ):
                         raise ValueError("Reranker returned invalid ranked IDs")
                     rank = {item: index for index, item in enumerate(ranked_ids)}
-                    candidates = sorted(
+                    reordered = sorted(
                         candidates,
                         key=lambda item: (rank.get(item.evidence_id, len(rank)), -item.score),
                     )
+                    candidates = [
+                        Evidence(
+                            evidence_id=item.evidence_id,
+                            document_id=item.document_id,
+                            page_number=item.page_number,
+                            text=item.text,
+                            score=1.0 / (RRF_K + position),
+                            visual_id=item.visual_id,
+                            section=item.section,
+                        )
+                        for position, item in enumerate(reordered, start=1)
+                    ]
                 except Exception:
                     # Ranking failure must not discard valid hybrid evidence.
                     pass
@@ -215,7 +259,9 @@ class HybridRetriever:
             for item in candidates:
                 if len(results) >= limit or remaining <= 0:
                     break
-                excerpt = item.text[:remaining]
+                excerpt = truncate_at_boundary(item.text, remaining)
+                if not excerpt:
+                    break
                 results.append(
                     Evidence(
                         evidence_id=item.evidence_id,
@@ -223,6 +269,8 @@ class HybridRetriever:
                         page_number=item.page_number,
                         text=excerpt,
                         score=item.score,
+                        visual_id=item.visual_id,
+                        section=item.section,
                     )
                 )
                 remaining -= len(excerpt)
@@ -231,6 +279,24 @@ class HybridRetriever:
     def delete_document(self, document_id: str) -> None:
         with self._connection() as connection:
             connection.execute("DELETE FROM chunks WHERE document_id = ?", (document_id,))
+            connection.execute("DELETE FROM visual_analysis WHERE document_id = ?", (document_id,))
+
+    def get_visual_analysis(self, document_id: str, cache_key: str) -> str | None:
+        with self._connection() as connection:
+            row = connection.execute(
+                "SELECT analysis FROM visual_analysis WHERE document_id = ? AND cache_key = ?",
+                (document_id, cache_key),
+            ).fetchone()
+        return row[0] if row else None
+
+    def cache_visual_analysis(self, document_id: str, visual_id: str, cache_key: str, analysis: str) -> None:
+        with self._connection() as connection:
+            connection.execute(
+                "INSERT INTO visual_analysis(document_id, visual_id, cache_key, analysis) "
+                "VALUES(?, ?, ?, ?) ON CONFLICT(document_id, cache_key) DO UPDATE SET "
+                "visual_id=excluded.visual_id, analysis=excluded.analysis",
+                (document_id, visual_id, cache_key, analysis),
+            )
 
     @contextmanager
     def _connection(self) -> Iterator[sqlite3.Connection]:
@@ -264,8 +330,18 @@ class HybridRetriever:
                 "CREATE TABLE IF NOT EXISTS chunks ("
                 "document_id TEXT NOT NULL, evidence_id TEXT NOT NULL, "
                 "page_number INTEGER NOT NULL, text TEXT NOT NULL, "
-                "content_hash TEXT NOT NULL, embedding BLOB, "
+                "section TEXT, content_hash TEXT NOT NULL, embedding BLOB, "
                 "PRIMARY KEY(document_id, evidence_id))"
+            )
+            chunk_columns = {
+                row[1] for row in connection.execute("PRAGMA table_info(chunks)").fetchall()
+            }
+            if "section" not in chunk_columns:
+                connection.execute("ALTER TABLE chunks ADD COLUMN section TEXT")
+            connection.execute(
+                "CREATE TABLE IF NOT EXISTS visual_analysis ("
+                "document_id TEXT NOT NULL, visual_id TEXT NOT NULL, cache_key TEXT NOT NULL, "
+                "analysis TEXT NOT NULL, PRIMARY KEY(document_id, cache_key))"
             )
             return connection
         except Exception:
@@ -337,6 +413,8 @@ def _fuse_rankings(
                 page_number=chunk.page_number,
                 text=chunk.text,
                 score=score,
+                visual_id=chunk.visual_id,
+                section=chunk.section,
             )
         )
     return results

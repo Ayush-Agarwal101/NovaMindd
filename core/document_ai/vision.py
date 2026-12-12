@@ -7,13 +7,25 @@ import json
 import re
 from difflib import SequenceMatcher
 from enum import StrEnum
-from typing import Annotated, Literal, Protocol, Sequence
+from typing import Annotated, Callable, Literal, Protocol, Sequence
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from core.inference.provider import ProviderError
 
 MAX_VISION_QUESTION_CHARS = 16_000
+_VISION_ANSWER_FORMATTING = (
+    "Choose structure from the information, not from whether the user requests a format. "
+    "When an answer contains multiple distinct observations, findings, features, or items, "
+    "group related details and use bullets; do not split every sentence into a separate bullet. "
+    "Use numbered lists only for sequential steps or ordered procedures. "
+    "Use concise headings for genuinely distinct sections or categories. "
+    "Use paragraphs for continuous explanations and tables only for structured comparisons. "
+    "For multi-image answers, group by image or analytical category when useful and keep "
+    "supporting Image N references. Keep related details together. "
+    "For numerical answers, use no numbered-list prefixes; keep each value and unit together "
+    "inside bold markers (for example **17.4%**). "
+)
 _NUMERIC_QUESTION_RE = re.compile(
     r"\b(?:calculate|compute|how many|how much|percentage|percent|combined share|"
     r"total|sum|average|numeric value|numerical value|measurement)\b",
@@ -246,6 +258,7 @@ async def analyze_images_together(
     normalized_pngs: Sequence[bytes],
     dimensions: Sequence[tuple[int, int]],
     provider: VisionModelProvider,
+    capture: Callable[[str, str, object], None] | None = None,
 ) -> tuple[JointVisionDraft, list[VisionResult], str]:
     """Analyse a bounded image set in one model context and attach validated source refs."""
     count = len(tasks)
@@ -275,7 +288,8 @@ async def analyze_images_together(
     if first.task_kind is VisionTaskKind.VISUAL_QUESTION:
         prompt = (
             f"Inspect all {count} supplied images to answer this visual question: {purpose}\n"
-            "Images are ordered Image 1, Image 2, etc. Evaluate each image independently because "
+            + _VISION_ANSWER_FORMATTING
+            + "Images are ordered Image 1, Image 2, etc. Evaluate each image independently because "
             "different requested facts may come from different images. Give a concise, complete "
             "final_answer with every requested value, unit, and calculation, attributed to the supporting "
             "Image N. Include only the minimum answer-critical findings needed to support the "
@@ -308,7 +322,8 @@ async def analyze_images_together(
     else:
         prompt = (
         f"Inspect all {count} supplied images to answer the user's original question: {purpose}. "
-        "Images are supplied in ascending order as Image 1, Image 2, etc. Images may contain "
+        + _VISION_ANSWER_FORMATTING
+        + "Images are supplied in ascending order as Image 1, Image 2, etc. Images may contain "
         "completely independent information. Inspect every image, but do not search for every "
         "requested fact in every image. Different parts of the question may be answered from "
         "different images. Inspect each image independently, then compare images only when they "
@@ -345,11 +360,18 @@ async def analyze_images_together(
             "vision_provider_unavailable",
             "The configured local provider cannot accept images.",
         )
+    if capture:
+        capture("vision", "prompt_template", {"task_kind": first.task_kind, "template": "joint_vision"})
+        capture("vision", "assembled_prompt", prompt)
     raw, model_id = await generate_vision(
         prompt, _joint_response_schema(first.task_kind), tuple(normalized_pngs)
     )
+    if capture:
+        capture("vision", "raw_response", raw)
     try:
         payload = json.loads(raw)
+        if capture:
+            capture("vision", "parsed_result", payload)
         if not isinstance(payload, dict) or set(payload) != {
             "final_answer", "findings", "conflicts", "unresolved"
         }:
@@ -505,6 +527,8 @@ async def analyze_images_together(
             if answer_measurements and not answer_measurements <= evidence_measurements:
                 raise ValueError("numeric answer is unsupported by critical findings")
     except json.JSONDecodeError as exc:
+        if capture:
+            capture("vision", "error", {"category": "vision_output_malformed"})
         raise ProviderError(
             "vision_output_invalid",
             "The local vision model returned invalid JSON for the joint image result.",
@@ -516,6 +540,8 @@ async def analyze_images_together(
             },
         ) from exc
     except (ValidationError, ValueError) as exc:
+        if capture:
+            capture("vision", "error", {"category": "vision_output_invalid"})
         raise ProviderError(
             "vision_output_invalid",
             "The local vision model returned an invalid joint result.",
@@ -551,6 +577,8 @@ async def analyze_images_together(
             f"{draft.final_answer.rstrip()}\n\nKey findings:\n"
             + "\n".join(key_finding_lines)
         )
+    if capture:
+        capture("vision", "validated_output", draft.model_dump(mode="json"))
 
     results: list[VisionResult] = []
     for task, image, (width, height) in zip(tasks, normalized_pngs, dimensions, strict=True):
@@ -599,6 +627,7 @@ async def analyze_image(
     width: int,
     height: int,
     provider: VisionModelProvider,
+    capture: Callable[[str, str, object], None] | None = None,
 ) -> VisionResult:
     """Run one bounded structured visual task over a previously sandbox-validated PNG."""
     if not normalized_png or len(normalized_png) > 6 * 1024 * 1024:
@@ -625,7 +654,8 @@ async def analyze_image(
         purpose += f" Focus your interpretation on this question: {task.question}"
     has_direct_question = task.task_kind is VisionTaskKind.VISUAL_QUESTION or bool(task.question)
     answer_rule = (
-        "Answer the specific question in one to three concise sentences, under 500 characters. "
+        "Answer the specific question concisely, under 500 characters, choosing the structure that "
+        "best fits the answer. "
         "The answer must be a non-empty string based on the image. "
         if has_direct_question
         else "Use null for answer when no direct question answer applies. "
@@ -638,7 +668,8 @@ async def analyze_image(
         "Do not invent unseen details. Describe uncertainty explicitly. Keep the description "
         "concise, and return only concise "
         "observations and list at most five short, concrete ambiguities. "
-        f"{answer_rule}Return structured fields: description, answer, observations, and "
+        + _VISION_ANSWER_FORMATTING
+        + f"{answer_rule}Return structured fields: description, answer, observations, and "
         "ambiguities. Each observation is a visible feature with a concise region description. "
         f"Task: {purpose}"
     )
@@ -648,14 +679,23 @@ async def analyze_image(
             "vision_provider_unavailable", "The configured local provider cannot accept images."
         )
     draft_model = VisionQuestionDraft if has_direct_question else VisionDraft
+    if capture:
+        capture("vision", "prompt_template", {"task_kind": task.task_kind, "template": "single_vision"})
+        capture("vision", "assembled_prompt", prompt)
     raw, model_id = await generate_vision(prompt, draft_model.model_json_schema(), normalized_png)
+    if capture:
+        capture("vision", "raw_response", raw)
     try:
         draft = draft_model.model_validate_json(raw)
     except (ValidationError, ValueError) as exc:
+        if capture:
+            capture("vision", "error", {"category": "vision_output_invalid"})
         raise ProviderError(
             "vision_output_invalid", "The local vision model returned an invalid structured result."
         ) from exc
-    return VisionResult(
+    if capture:
+        capture("vision", "parsed_result", draft.model_dump(mode="json"))
+    result = VisionResult(
         task_id=task.task_id,
         image_index=task.image_index,
         image_count=task.image_count,
@@ -671,6 +711,9 @@ async def analyze_image(
         observations=draft.observations,
         ambiguities=draft.ambiguities,
     )
+    if capture:
+        capture("vision", "validated_output", result.model_dump(mode="json"))
+    return result
 
 
 def source_reference(normalized_png: bytes) -> str:

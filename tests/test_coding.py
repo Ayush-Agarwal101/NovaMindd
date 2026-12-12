@@ -86,6 +86,19 @@ def coding_client(
     )
 
 
+def approved_coding_execution(client: SyncASGITestClient, payload: dict[str, Any]):
+    approval_response = client.post("/api/coding/execution-approval", json=payload)
+    assert approval_response.status_code == 200, approval_response.text
+    approval_id = approval_response.json()["approval_id"]
+    approved = client.post(f"/api/approvals/{approval_id}/approve")
+    assert approved.status_code == 204, approved.text
+    return client.post(
+        "/api/coding/tasks",
+        json=payload,
+        headers={"X-Approval-ID": approval_id},
+    )
+
+
 def test_python_analysis_is_deterministic_and_never_executes() -> None:
     assert analyze_python("print('hello')") == ["Python syntax is valid."]
     assert analyze_python("if True print('no')") == ["Syntax error at line 1: invalid syntax"]
@@ -227,8 +240,8 @@ def test_coding_contract_rejects_unknown_fields_and_bounds_code() -> None:
 def test_explicit_execute_returns_typed_result_and_audit(tmp_path: Path) -> None:
     runner = StubCodingRunner()
     with coding_client(tmp_path, runner) as client:
-        response = client.post(
-            "/api/coding/tasks", json={"operation": "execute", "code": "print(42)"}
+        response = approved_coding_execution(
+            client, {"operation": "execute", "code": "print(42)"}
         )
     assert response.status_code == 200
     assert response.json()["status"] == "completed"
@@ -239,15 +252,53 @@ def test_explicit_execute_returns_typed_result_and_audit(tmp_path: Path) -> None
         json.loads(line)
         for line in (tmp_path / "private-data" / "audit" / "events.jsonl").read_text().splitlines()
     ]
-    assert [event["outcome"] for event in events] == ["allowed", "completed"]
+    assert [event["outcome"] for event in events][-2:] == ["allowed", "completed"]
+
+
+def test_execute_requires_exact_approved_one_use_capability(tmp_path: Path) -> None:
+    runner = StubCodingRunner()
+    payload = {"operation": "execute", "code": "print(42)"}
+    with coding_client(tmp_path, runner) as client:
+        missing = client.post("/api/coding/tasks", json=payload)
+        assert missing.status_code == 428
+        assert missing.json()["error"]["code"] == "approval_required"
+        assert runner.calls == 0
+
+        issued = client.post("/api/coding/execution-approval", json=payload)
+        assert issued.status_code == 200
+        approval_id = issued.json()["approval_id"]
+        unapproved = client.post(
+            "/api/coding/tasks", json=payload, headers={"X-Approval-ID": approval_id}
+        )
+        assert unapproved.status_code == 409
+        assert runner.calls == 0
+
+        assert client.post(f"/api/approvals/{approval_id}/approve").status_code == 204
+        changed = client.post(
+            "/api/coding/tasks",
+            json={"operation": "execute", "code": "print(99)"},
+            headers={"X-Approval-ID": approval_id},
+        )
+        assert changed.status_code == 409
+        assert runner.calls == 0
+
+        approved = client.post(
+            "/api/coding/tasks", json=payload, headers={"X-Approval-ID": approval_id}
+        )
+        assert approved.status_code == 200
+        replay = client.post(
+            "/api/coding/tasks", json=payload, headers={"X-Approval-ID": approval_id}
+        )
+        assert replay.status_code == 409
+        assert runner.calls == 1
 
 
 def test_coding_execution_passes_bounded_csv_and_json_to_fixed_worker(tmp_path: Path) -> None:
     runner = StubCodingRunner()
     with coding_client(tmp_path, runner) as client:
-        response = client.post(
-            "/api/coding/tasks",
-            json={
+        response = approved_coding_execution(
+            client,
+            {
                 "operation": "execute",
                 "code": "print('read inputs')",
                 "input_files": [
@@ -293,8 +344,8 @@ def test_execution_failure_and_missing_dependency_are_explicit(tmp_path: Path) -
         }
     )
     with coding_client(tmp_path / "failed", failed) as client:
-        response = client.post(
-            "/api/coding/tasks", json={"operation": "execute", "code": "raise RuntimeError()"}
+        response = approved_coding_execution(
+            client, {"operation": "execute", "code": "raise RuntimeError()"}
         )
     assert response.status_code == 200
     assert response.json()["status"] == "failed"
@@ -312,9 +363,9 @@ def test_execution_failure_and_missing_dependency_are_explicit(tmp_path: Path) -
         }
     )
     with coding_client(tmp_path / "missing", missing) as client:
-        response = client.post(
-            "/api/coding/tasks",
-            json={"operation": "execute", "code": "import uninstalled_package_xyz"},
+        response = approved_coding_execution(
+            client,
+            {"operation": "execute", "code": "import uninstalled_package_xyz"},
         )
     assert response.status_code == 200
     assert response.json()["message"] == "missing_dependency:uninstalled_package_xyz"
@@ -323,8 +374,8 @@ def test_execution_failure_and_missing_dependency_are_explicit(tmp_path: Path) -
 def test_runner_errors_fail_closed_at_api_boundary(tmp_path: Path) -> None:
     runner = StubCodingRunner(error=SandboxError("operation_timeout"))
     with coding_client(tmp_path, runner) as client:
-        response = client.post(
-            "/api/coding/tasks", json={"operation": "execute", "code": "while True: pass"}
+        response = approved_coding_execution(
+            client, {"operation": "execute", "code": "while True: pass"}
         )
     assert response.status_code == 503
     assert response.json()["error"]["code"] == "operation_timeout"

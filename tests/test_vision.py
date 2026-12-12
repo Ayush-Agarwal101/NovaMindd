@@ -129,6 +129,13 @@ def test_visual_question_api_audits_authorization_and_returns_structured_provena
     assert result["answer"].startswith("Flow proceeds")
     assert result["source_ref"] == source_reference(b"\x89PNG\r\n\x1a\nnormalized")
     assert result["model_id"] == "qwen3-vl:2b-instruct-q4_K_M"
+    assert "Choose structure from the information" in provider.prompt
+    assert "not from whether the user requests a format" in provider.prompt
+    assert "Use numbered lists only for sequential steps or ordered procedures" in provider.prompt
+    assert "Use concise headings" in provider.prompt
+    assert "paragraphs for continuous explanations" in provider.prompt
+    assert "inside bold markers" in provider.prompt
+    assert "For numerical answers, use no numbered-list prefixes" in provider.prompt
     assert result["grounding_status"] == "model_output_unverified"
     assert result["image_index"] == 1 and result["image_count"] == 1
     assert result["page_number"] is None
@@ -169,7 +176,16 @@ def test_vision_api_jointly_analyzes_heatmap_and_pareto_with_source_mapping(tmp_
     assert "For explicit numerical requests, include the numeric answer" in provider.prompts[0]
     assert "unavailable with value=null" in provider.prompts[0]
     assert "a single image index is valid" in provider.prompts[0]
-    assert "If no genuine cross-image contradiction exists, return an empty conflicts list." in provider.prompts[0]
+    assert (
+        "If no genuine cross-image contradiction exists, return an empty conflicts list."
+        in provider.prompts[0]
+    )
+    assert "Choose structure from the information" in provider.prompts[0]
+    assert "multiple distinct observations, findings, features, or items" in provider.prompts[0]
+    assert "tables only for structured comparisons" in provider.prompts[0]
+    assert "group by image or analytical category" in provider.prompts[0]
+    assert "For numerical answers, use no numbered-list prefixes" in provider.prompts[0]
+    assert "inside bold markers (for example **17.4%**)" in provider.prompts[0]
     assert "Cell 4" in body["final_answer"] and "downtime" in body["final_answer"]
     assert provider.calls == 1
     assert provider.image == (
@@ -604,6 +620,13 @@ def test_two_image_visual_question_uses_concise_schema_and_keeps_critical_eviden
     assert all(finding.answer_critical for finding in draft.findings)
     assert [result.source_ref for result in results] == [task.source_ref for task in tasks]
     assert "minimum answer-critical findings" in provider.prompt
+    assert "Choose structure from the information" in provider.prompt
+    assert "not from whether the user requests a format" in provider.prompt
+    assert "multiple distinct observations, findings, features, or items" in provider.prompt
+    assert "Use numbered lists only for sequential steps or ordered procedures" in provider.prompt
+    assert "group by image or analytical category" in provider.prompt
+    assert "For numerical answers, use no numbered-list prefixes" in provider.prompt
+    assert "inside bold markers (for example **17.4%**)" in provider.prompt
     assert "value is optional" in provider.prompt
     assert '"value":"17.4%"' in provider.prompt
     assert "Examples are formats only; never copy their claims" in provider.prompt

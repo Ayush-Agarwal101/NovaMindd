@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState, type FormEvent } from "react";
-import type { VisionBatchResult, VisionResult, VisionTaskKind } from "../types/api";
+import type { DetailedCaptureMode, VisionBatchResult, VisionResult, VisionTaskKind } from "../types/api";
 import {
   MAX_VISION_IMAGES,
   MAX_VISION_TOTAL_BYTES,
@@ -7,6 +7,7 @@ import {
   mergeVisionImages,
 } from "../utils/codingFiles";
 import { EvidenceAccordion } from "../components/EvidenceAccordion";
+import { MarkdownContent } from "../components/MarkdownContent";
 import {
   IconAlert,
   IconArrowRight,
@@ -15,6 +16,7 @@ import {
   IconVision,
 } from "../components/Icons";
 import { ModelTracePanel } from "../components/ModelTracePanel";
+import { formatVisionAnswer } from "./visionAnswer";
 
 const VISION_MODES: { id: VisionTaskKind; label: string; hint: string }[] = [
   { id: "description", label: "Describe Image", hint: "General visual content summary" },
@@ -105,12 +107,14 @@ export function VisionWorkspace(props: {
   question: string;
   result: VisionBatchResult | null;
   busy: boolean;
+  detailedCaptureMode?: DetailedCaptureMode;
   setFiles: (files: File[]) => void;
   setTaskKind: (kind: VisionTaskKind) => void;
   setQuestion: (question: string) => void;
-  submit: (event: FormEvent<HTMLFormElement>) => Promise<void>;
+  submit: (event: FormEvent<HTMLFormElement>, captureDetails?: boolean) => Promise<void>;
 }) {
   const [uploadError, setUploadError] = useState("");
+  const [captureDetails, setCaptureDetails] = useState(false);
 
   // Preserve exact canonical upload order without sorting
   const previews = useMemo(
@@ -165,21 +169,26 @@ export function VisionWorkspace(props: {
 
   const primaryAnswer = useMemo(() => {
     if (!props.result || orderedResults.length === 0) return "";
+    let answer: string;
     if (props.result.final_answer && props.result.final_answer.trim()) {
-      return props.result.final_answer.trim();
-    }
-    if (orderedResults.length === 1) {
+      answer = props.result.final_answer.trim();
+    } else if (orderedResults.length === 1) {
       const only = orderedResults[0];
-      return (only.answer?.trim() || only.description.trim());
+      answer = only.answer?.trim() || only.description.trim();
+    } else {
+      answer = orderedResults
+        .map((item, idx) => {
+          const label = `Image ${item.image_index ?? idx + 1}`;
+          const body = item.answer?.trim() || item.description.trim();
+          return body ? `**${label}**\n\n${body}` : "";
+        })
+        .filter(Boolean)
+        .join("\n\n");
     }
-    return orderedResults
-      .map((item, idx) => {
-        const label = `Image ${item.image_index ?? idx + 1}`;
-        const body = item.answer?.trim() || item.description.trim();
-        return body ? `${label}: ${body}` : "";
-      })
-      .filter(Boolean)
-      .join("\n\n");
+    return formatVisionAnswer(
+      answer,
+      orderedResults.length > 1 ? props.result.supporting_findings ?? [] : [],
+    );
   }, [props.result, orderedResults]);
 
   const totalBytes = props.files.reduce((sum, f) => sum + f.size, 0);
@@ -297,7 +306,11 @@ export function VisionWorkspace(props: {
           )}
         </div>
 
-        <form className="vision-controls-form" onSubmit={(event) => void props.submit(event)}>
+        <form className="vision-controls-form" onSubmit={(event) => {
+          const capture = captureDetails;
+          setCaptureDetails(false);
+          void props.submit(event, capture);
+        }}>
           <div className="field">
             <span className="field-label">Visual task mode</span>
             <div className="vision-mode-grid" role="radiogroup" aria-label="Visual task mode">
@@ -347,6 +360,21 @@ export function VisionWorkspace(props: {
               Vision Model is installed or permitted within your resource budget, SovereignAI reports
               that clearly rather than falling back to external services.
             </p>
+            <label className="diagnostics-enable-option">
+              <input
+                type="checkbox"
+                checked={captureDetails || props.detailedCaptureMode === "always" || props.detailedCaptureMode === "next"}
+                disabled={props.busy || props.detailedCaptureMode === "always" || props.detailedCaptureMode === "next"}
+                onChange={(event) => setCaptureDetails(event.target.checked)}
+              />
+              <span>
+                {props.detailedCaptureMode === "always"
+                  ? "Detailed execution capture enabled globally (Settings)"
+                  : props.detailedCaptureMode === "next"
+                    ? "Detailed execution capture armed for next run (Settings)"
+                    : "Capture detailed execution for next run"}
+              </span>
+            </label>
             <button
               type="submit"
               className="btn btn-primary"
@@ -399,7 +427,7 @@ export function VisionWorkspace(props: {
             {/* Prominent Final Answer */}
             <section className="vision-final-answer" aria-label="Final Answer">
               <span className="meta-label">Final Answer</span>
-              <p className="vision-final-prose">{primaryAnswer}</p>
+              <MarkdownContent content={primaryAnswer} />
             </section>
 
             {/* Concise Conflict / Unresolved notices if present */}
@@ -473,7 +501,7 @@ export function VisionWorkspace(props: {
                               {finding.label && (
                                 <span className="badge badge-neutral">{finding.label}</span>
                               )}
-                              <span>{finding.text}</span>
+                              <MarkdownContent content={finding.text} />
                               {finding.meta && (
                                 <span className="mono muted-text">({finding.meta})</span>
                               )}
@@ -483,7 +511,7 @@ export function VisionWorkspace(props: {
                       )}
 
                       {showDescription && (
-                        <p className="evidence-description">{item.description}</p>
+                        <MarkdownContent content={item.description} />
                       )}
 
                       {item.ambiguities.length > 0 && (

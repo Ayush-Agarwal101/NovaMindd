@@ -30,6 +30,7 @@ class CodingRequest(BaseModel):
     task: str = Field(default="", max_length=2_000)
     context: str = Field(default="", max_length=16_000)
     stdin: str = Field(default="", max_length=4_096)
+    capture_details: bool = False
 
 
 class CodingInputFile(BaseModel):
@@ -58,6 +59,7 @@ class CodingResponse(BaseModel):
     model_id: str | None = Field(default=None, max_length=128)
     model_trace: list[ModelInferenceTrace] = Field(default_factory=list, max_length=128)
     output_files: list[CodingInputFile] = Field(default_factory=list, max_length=8)
+    execution_id: str | None = None
 
 
 class CodingPipelineError(Exception):

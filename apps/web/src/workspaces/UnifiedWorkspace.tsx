@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef, useState, type FormEvent } from "react";
 import { api } from "../api/client";
 import type {
   CodingResult,
+  DetailedCaptureMode,
   DocumentInfo,
   PlanStage,
   ProposedPlan,
@@ -461,6 +462,8 @@ export function UnifiedWorkspace({
   uploading,
   removeDocument,
   runtimeSnapshot,
+  detailedCaptureMode = "off",
+  onCaptureConsumed,
   onSendCodeToCoding,
   onRecordSession,
 }: {
@@ -469,6 +472,8 @@ export function UnifiedWorkspace({
   uploading: boolean;
   removeDocument?: (documentId: string) => void;
   runtimeSnapshot: RuntimeSnapshot | null;
+  detailedCaptureMode?: DetailedCaptureMode;
+  onCaptureConsumed?: () => void;
   onSendCodeToCoding: (code: string, taskContext: string, files?: File[]) => void;
   onRecordSession: (record: Omit<SessionExecutionRecord, "id" | "timestamp">) => void;
 }) {
@@ -521,6 +526,7 @@ export function UnifiedWorkspace({
   const [codeExecResult, setCodeExecResult] = useState<CodingResult | null>(null);
   const [codeError, setCodeError] = useState("");
   const [copiedCode, setCopiedCode] = useState(false);
+  const [captureDetails, setCaptureDetails] = useState(false);
   const draftPersistenceRef = useRef<{
     ready: boolean;
     busyMode: string;
@@ -846,6 +852,8 @@ export function UnifiedWorkspace({
 
   async function approveAndExecute() {
     if (!proposed) return;
+    const capture = captureDetails;
+    setCaptureDetails(false);
     let submitted = false;
     setBusyMode("executing");
     setError("");
@@ -854,7 +862,7 @@ export function UnifiedWorkspace({
       rememberWorkflow(proposed.plan_id);
       submitted = true;
       setExecutionSubmitted(true);
-      const outcome = await api.executeWorkflowPlan(proposed.plan_id);
+      const outcome = await api.executeWorkflowPlan(proposed.plan_id, capture);
       setRunResult(outcome);
       setRemoteStageOutcomes(outcome.stages);
       setBusyMode("");
@@ -870,7 +878,7 @@ export function UnifiedWorkspace({
         title: proposed.plan.summary || "Unified Workflow execution",
         status: outcome.status === "cancelled" ? "failed" : outcome.status,
         summary: `${outcome.stages.length} stage(s): ${outcome.stages.map((s) => `${s.pipeline} (${s.status})`).join(" → ")}`,
-        request_id: outcome.inference_trace[0]?.request_id ?? null,
+        request_id: outcome.execution_id ?? outcome.inference_trace[0]?.request_id ?? null,
         model_trace: outcome.inference_trace,
         stages: outcome.stages,
         sourceDocuments: documents.filter((document) => documentIds.includes(document.document_id)),
@@ -891,6 +899,7 @@ export function UnifiedWorkspace({
         setBusyMode("");
         setExecutionSubmitted(false);
       }
+      onCaptureConsumed?.();
     }
   }
 
@@ -1464,18 +1473,35 @@ export function UnifiedWorkspace({
             </div>
 
             {!runResult && busyMode !== "executing" && (
-              <button
-                type="button"
-                className="btn btn-primary"
-                disabled={Boolean(busyMode)}
-                onClick={() => void approveAndExecute()}
-              >
-                <>
-                  <IconLock size={14} />
-                  <span>Approve Plan &amp; Execute</span>
-                  <IconPlay size={14} />
-                </>
-              </button>
+              <div className="workflow-code-btn-group">
+                <label className="diagnostics-enable-option">
+                  <input
+                    type="checkbox"
+                    checked={captureDetails || detailedCaptureMode === "always" || detailedCaptureMode === "next"}
+                    disabled={Boolean(busyMode) || detailedCaptureMode === "always" || detailedCaptureMode === "next"}
+                    onChange={(event) => setCaptureDetails(event.target.checked)}
+                  />
+                  <span>
+                    {detailedCaptureMode === "always"
+                      ? "Detailed execution capture enabled globally (Settings)"
+                      : detailedCaptureMode === "next"
+                        ? "Detailed execution capture armed for next run (Settings)"
+                        : "Capture detailed execution for next run"}
+                  </span>
+                </label>
+                <button
+                  type="button"
+                  className="btn btn-primary"
+                  disabled={Boolean(busyMode)}
+                  onClick={() => void approveAndExecute()}
+                >
+                  <>
+                    <IconLock size={14} />
+                    <span>Approve Plan &amp; Execute</span>
+                    <IconPlay size={14} />
+                  </>
+                </button>
+              </div>
             )}
             {!runResult && busyMode === "executing" && !executionSubmitted && (
               <span className="badge badge-neutral">Starting approved workflow…</span>

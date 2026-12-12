@@ -12,6 +12,7 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_valida
 
 Pipeline = Literal["document", "vision", "coding", "reasoning"]
 ResourceMode = Literal["automatic", "manual"]
+DetailedCaptureMode = Literal["off", "next", "always"]
 
 
 class PlatformSettings(BaseModel):
@@ -28,10 +29,11 @@ class PlatformSettings(BaseModel):
     resource_mode: ResourceMode = "automatic"
     manual_vram_budget_mib: int = Field(default=4096, ge=512, le=131072)
     vram_reserve_mib: int = Field(default=1024, ge=0, le=65536)
-    # Outbound permissions remain false until an external enforcement backend exists.
+    # Guards application-managed Ollama HTTP egress; it is not a host firewall.
     allow_internet: bool = False
     allow_model_downloads: bool = False
     allow_python_package_install: bool = False
+    detailed_capture_mode: DetailedCaptureMode = "off"
 
     @model_validator(mode="after")
     def enforce_supported_permissions(self) -> PlatformSettings:
@@ -47,8 +49,8 @@ class PlatformSettings(BaseModel):
                 or any(ord(char) < 32 for char in model_id)
             ):
                 raise ValueError("Model default identifier is invalid")
-        if self.allow_internet or self.allow_model_downloads or self.allow_python_package_install:
-            raise ValueError("Outbound permissions cannot be enabled without verified enforcement")
+        if self.allow_model_downloads or self.allow_python_package_install:
+            raise ValueError("Model downloads and package installation are not implemented")
         return self
 
 

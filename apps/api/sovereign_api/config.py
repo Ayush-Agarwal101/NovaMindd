@@ -95,18 +95,21 @@ class Settings(BaseSettings):
     @classmethod
     def inference_endpoint_must_be_loopback(cls, value: str) -> str:
         parsed = urlsplit(value)
-        if parsed.scheme != "http" or not parsed.hostname or parsed.username or parsed.password:
-            raise ValueError("Ollama endpoint must be an HTTP loopback URL without credentials")
+        if parsed.scheme not in {"http", "https"} or not parsed.hostname or parsed.username or parsed.password:
+            raise ValueError("Ollama endpoint must be an HTTP(S) origin without credentials")
         if parsed.path not in ("", "/") or parsed.query or parsed.fragment:
             raise ValueError(
                 "Ollama endpoint must be a URL origin without path, query, or fragment"
             )
         try:
             address = ipaddress.ip_address(parsed.hostname)
-        except ValueError as exc:
-            raise ValueError("Ollama endpoint must use a literal loopback IP address") from exc
-        if not address.is_loopback:
-            raise ValueError("Ollama endpoint must be loopback-only")
+            is_loopback = address.is_loopback
+        except ValueError:
+            is_loopback = False
+        if is_loopback and parsed.scheme != "http":
+            raise ValueError("Local Ollama endpoints must use HTTP")
+        if not is_loopback and parsed.scheme != "https":
+            raise ValueError("Remote Ollama endpoints must use HTTPS")
         return value.rstrip("/")
 
     @field_validator("ollama_model")

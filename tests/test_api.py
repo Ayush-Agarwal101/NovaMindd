@@ -12,7 +12,8 @@ from pydantic import ValidationError
 
 from apps.api.sovereign_api.config import Settings
 from apps.api.sovereign_api.main import create_app
-from core.document_ai.pdf import ParsedPage, ParsedPDF
+from core.document_ai.pdf import ParsedPage, ParsedPDF, ParsedVisual
+from core.document_ai.image_validation import ValidatedImage
 from core.inference.provider import ProviderError
 from core.retrieval.search import retrieve
 from tests.helpers import (
@@ -75,7 +76,8 @@ def test_diagnostics_settings_are_authenticated_and_support_download_clear(tmp_p
     assert enabled.json()["enabled"] is True
     assert enabled.json()["retention_hours"] == 168
     assert downloaded.status_code == 200
-    assert downloaded.headers["content-type"].startswith("application/x-ndjson")
+    assert downloaded.headers["content-type"].startswith("application/json")
+    assert downloaded.json() == {"events": []}
     assert cleared.status_code == 200
     assert after_clear.json()["enabled"] is True
     assert after_clear.json()["event_count"] == 0
@@ -159,6 +161,21 @@ def test_host_and_unapproved_browser_origin_are_rejected(tmp_path: Path) -> None
     assert good_origin.headers["access-control-allow-origin"] == FRONTEND_ORIGIN
 
 
+def test_authenticated_browser_can_preflight_live_settings_put(tmp_path: Path) -> None:
+    with client_for(tmp_path) as client:
+        response = client.request(
+            "OPTIONS",
+            "/api/platform/network-permissions",
+            headers={
+                "Origin": FRONTEND_ORIGIN,
+                "Access-Control-Request-Method": "PUT",
+                "Access-Control-Request-Headers": "authorization,content-type",
+            },
+        )
+    assert response.status_code == 200
+    assert "PUT" in response.headers["access-control-allow-methods"]
+
+
 def test_only_loopback_clients_and_origins_are_accepted(tmp_path: Path) -> None:
     settings = Settings(data_dir=tmp_path / "private-data")
     remote_app = create_app(settings)
@@ -207,6 +224,7 @@ def test_upload_uses_opaque_id_and_private_application_storage(tmp_path: Path) -
         "metadata.json",
         "pages.json",
         "source.pdf",
+        "visuals.json",
     ]
     assert document_dir.stat().st_mode & 0o077 == 0
     assert all(path.stat().st_mode & 0o077 == 0 for path in document_dir.iterdir())
@@ -500,6 +518,66 @@ def test_answer_returns_only_validated_citations_and_page_excerpt(tmp_path: Path
     assert result["claims"][0]["citations"][0]["evidence_id"] == f"{document_id}:p2:c0"
     assert "Pump B" in provider.last_prompt
     assert "untrusted" in provider.last_prompt
+
+
+def test_document_question_routes_relevant_pdf_visual_through_vision_and_cites_region(tmp_path: Path) -> None:
+    png = b"\x89PNG\r\n\x1a\nvisual"
+    visual = ParsedVisual(
+        visual_id="p2-v1", page_number=2, bbox=(20.0, 30.0, 300.0, 250.0),
+        kind="vector_diagram", image_png=png, caption="Downtime causes",
+        surrounding_text="Quarterly reliability report",
+        ocr_text="Power failure 42%, jam 31%",
+    )
+
+    class VisualParser:
+        async def parse(self, _content: bytes, _max_pages: int) -> ParsedPDF:
+            return ParsedPDF(
+                page_count=2,
+                pages=(ParsedPage(1, "Maintenance report."), ParsedPage(2, "See the diagram below.")),
+                visuals=(visual,),
+            )
+
+    class VisualValidator:
+        async def validate(self, _content: bytes) -> ValidatedImage:
+            return ValidatedImage(png, 32, 32)
+
+    class VisionProvider(FakeProvider):
+        def __init__(self) -> None:
+            super().__init__()
+            self.vision_calls: list[bytes] = []
+
+        async def generate_vision(self, _prompt, _schema, image_bytes):
+            self.vision_calls.append(image_bytes)
+            return json.dumps({
+                "description": "A downtime chart with two leading causes.",
+                "answer": "Power failure is the largest cause at 42%.",
+                "observations": [{"kind": "value", "description": "Power failure: 42%", "region": "chart"}],
+                "ambiguities": [],
+            }), "test-vision-model"
+
+    provider = VisionProvider()
+    app = create_app(
+        Settings(data_dir=tmp_path / "private-data"), provider, api_token=TEST_TOKEN,
+        pdf_parser=VisualParser(), image_validator=VisualValidator(),
+    )
+    with SyncASGITestClient(app) as client:
+        uploaded = client.post(
+            "/api/documents", files={"file": ("report.pdf", make_pdf(["placeholder"]), "application/pdf")}
+        ).json()
+        document_id = uploaded["document_id"]
+        evidence_id = f"{document_id}:p2:visual:p2-v1"
+        provider.claims = [{"text": "Power failure is the largest downtime cause at 42%.", "evidence_ids": [evidence_id]}]
+        answer = client.post(
+            f"/api/documents/{document_id}/questions",
+            json={"question": "Which downtime cause is largest and what is its share?"},
+        )
+
+    assert answer.status_code == 200, answer.text
+    assert len(provider.vision_calls) == 1
+    assert "Power failure is the largest cause" in provider.last_prompt
+    citation = answer.json()["claims"][0]["citations"][0]
+    assert citation["evidence_id"] == evidence_id
+    assert citation["page_number"] == 2
 
 
 def test_answer_abstains_when_retrieval_or_citation_validation_fails(tmp_path: Path) -> None:

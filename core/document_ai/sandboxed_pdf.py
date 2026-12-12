@@ -8,7 +8,11 @@ from typing import Protocol
 
 import pymupdf
 
-from core.document_ai.pdf import ParsedPage, ParsedPDF, PDFInputError
+import base64
+import math
+import re
+
+from core.document_ai.pdf import ParsedPage, ParsedPDF, ParsedVisual, PDFInputError
 from core.sandbox.bubblewrap import BubblewrapRunner, OperationProfile, SandboxError
 
 
@@ -63,7 +67,19 @@ class SandboxedPDFParser:
                 page.page_number != index + 1 for index, page in enumerate(pages)
             ):
                 raise PDFInputError("extraction_failed", "The PDF text could not be extracted.")
-            return ParsedPDF(page_count=page_count, pages=pages)
+            raw_visuals = result.get("visuals", [])
+            if not isinstance(raw_visuals, list):
+                raise PDFInputError("extraction_failed", "PDF visuals could not be extracted.")
+            visuals = tuple(_parsed_visual(item) for item in raw_visuals if isinstance(item, dict))
+            if len(visuals) != len(raw_visuals):
+                raise PDFInputError("extraction_failed", "PDF visuals could not be extracted.")
+            return ParsedPDF(
+                page_count=page_count,
+                pages=pages,
+                visuals=visuals,
+                metadata=_parsed_metadata(result.get("metadata")),
+                toc=_parsed_toc(result.get("toc"), page_count),
+            )
         except PDFInputError:
             raise
         except (UnicodeDecodeError, json.JSONDecodeError, TypeError, ValueError) as exc:
@@ -126,9 +142,81 @@ def _parsed_page(item: dict[str, object]) -> ParsedPage:
         or (method == "text" and confidence is not None)
     ):
         raise PDFInputError("extraction_failed", "The document text could not be extracted.")
+    raw_hints = item.get("heading_hints", [])
+    hints = tuple(
+        hint.strip()
+        for hint in (raw_hints if isinstance(raw_hints, list) else [])
+        if isinstance(hint, str) and hint.strip()
+    )[:24]
     return ParsedPage(
         page_number=page_number,
         text=text,
         extraction_method=method,
         ocr_confidence=confidence,
+        heading_hints=hints,
+    )
+
+
+def _parsed_metadata(raw: object) -> dict[str, str]:
+    if not isinstance(raw, dict):
+        return {}
+    return {
+        key: value.strip()[:512]
+        for key, value in raw.items()
+        if isinstance(key, str) and isinstance(value, str) and value.strip()
+    }
+
+
+def _parsed_toc(raw: object, page_count: int) -> tuple[tuple[int, str, int], ...]:
+    if not isinstance(raw, list):
+        return ()
+    entries: list[tuple[int, str, int]] = []
+    for item in raw[:512]:
+        if (
+            isinstance(item, list)
+            and len(item) == 3
+            and isinstance(item[0], int)
+            and not isinstance(item[0], bool)
+            and 1 <= item[0] <= 6
+            and isinstance(item[1], str)
+            and item[1].strip()
+            and isinstance(item[2], int)
+            and not isinstance(item[2], bool)
+            and 1 <= item[2] <= page_count
+        ):
+            entries.append((item[0], item[1].strip()[:240], item[2]))
+    return tuple(entries)
+
+
+def _parsed_visual(item: dict[str, object]) -> ParsedVisual:
+    visual_id, page_number, bbox = item.get("visual_id"), item.get("page_number"), item.get("bbox")
+    encoded, kind = item.get("image_png"), item.get("kind")
+    if (
+        not isinstance(visual_id, str) or not re.fullmatch(r"p[1-9][0-9]*-v[1-9][0-9]*", visual_id)
+        or not isinstance(page_number, int) or isinstance(page_number, bool) or page_number < 1
+        or not isinstance(bbox, list) or len(bbox) != 4
+        or any(not isinstance(value, (int, float)) or isinstance(value, bool) for value in bbox)
+        or any(not math.isfinite(value) for value in bbox)
+        or bbox[2] <= bbox[0]
+        or bbox[3] <= bbox[1]
+        or kind not in {"embedded_image", "vector_diagram"}
+        or not isinstance(encoded, str)
+        or any(not isinstance(item.get(key, ""), str) for key in ("caption", "surrounding_text", "ocr_text"))
+    ):
+        raise PDFInputError("extraction_failed", "PDF visual metadata is invalid.")
+    try:
+        image = base64.b64decode(encoded, validate=True) if encoded else b""
+    except ValueError as exc:
+        raise PDFInputError("extraction_failed", "PDF visual image data is invalid.") from exc
+    if len(image) > 6 * 1024 * 1024:
+        raise PDFInputError("extraction_failed", "A PDF visual exceeds the image limit.")
+    return ParsedVisual(
+        visual_id=visual_id,
+        page_number=page_number,
+        bbox=tuple(float(value) for value in bbox),
+        kind=kind,
+        image_png=image,
+        caption=item.get("caption", ""),
+        surrounding_text=item.get("surrounding_text", ""),
+        ocr_text=item.get("ocr_text", ""),
     )

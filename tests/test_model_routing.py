@@ -738,3 +738,35 @@ def test_residency_controls_require_installed_model() -> None:
     assert provider.unloaded == ["qwen2.5:3b"]
     with pytest.raises(ProviderError):
         asyncio.run(residency.load("not-installed"))
+
+
+def test_router_embed_uses_registry_and_reclaims_idle_vram() -> None:
+    from core.inference.routing import EMBEDDING_MODEL_ID
+
+    class EmbedProvider(ManagedProvider):
+        def __init__(self) -> None:
+            super().__init__({"qwen2.5:3b", EMBEDDING_MODEL_ID}, {"qwen2.5:3b": 2200})
+            self.unloaded: list[str] = []
+            self.loaded: list[str] = []
+            self.embed_calls: list[tuple[list[str], str]] = []
+
+        async def unload_model(self, model: str) -> None:
+            self.unloaded.append(model)
+            self.resident.pop(model, None)
+
+        async def load_model(self, model: str) -> None:
+            self.loaded.append(model)
+            self.resident[model] = 768
+
+        async def embed(self, inputs, model: str):
+            self.embed_calls.append((list(inputs), model))
+            return [[0.5, 0.5] for _ in inputs]
+
+    provider = EmbedProvider()
+    router = ModelRouter(provider, vram_budget_mib=2500)
+    vectors, used_model = asyncio.run(router.embed(["chunk text"]))
+    assert used_model == EMBEDDING_MODEL_ID
+    assert vectors == [[0.5, 0.5]]
+    assert provider.unloaded == ["qwen2.5:3b"]
+    assert provider.loaded == [EMBEDDING_MODEL_ID]
+    assert provider.embed_calls == [(["chunk text"], EMBEDDING_MODEL_ID)]

@@ -49,8 +49,14 @@ class DiagnosticEvent(BaseModel):
     execution_id: str = Field(pattern=r"^[A-Za-z0-9._:-]{1,128}$")
     stage_id: str = Field(pattern=r"^[A-Za-z0-9._:-]{1,64}$")
     event_type: Literal[
-        "source_reference_validation", "document_answer_validation", "stage_failure"
+        "source_reference_validation", "document_answer_validation", "stage_failure",
+        "operational_stage",
     ]
+    stage_name: str | None = Field(default=None, pattern=r"^[a-z][a-z0-9_.:-]{0,63}$")
+    duration_ms: int | None = Field(default=None, ge=0, le=86_400_000)
+    outcome: Literal["completed", "failed", "skipped"] | None = None
+    model_id: str | None = Field(default=None, pattern=r"^[A-Za-z0-9._:/-]{1,128}$")
+    counts: dict[str, int] = Field(default_factory=dict, max_length=12)
     document_citation_ids: list[str] = Field(default_factory=list, max_length=32)
     allowed_source_ids: list[str] = Field(default_factory=list, max_length=32)
     model_returned_source_refs: list[str] = Field(default_factory=list, max_length=32)
@@ -169,6 +175,68 @@ class DiagnosticsStore:
                 self._append_private(payload)
         except Exception:
             return
+
+    def record_stage_event(
+        self,
+        *,
+        execution_id: str,
+        stage_id: str,
+        duration_ms: int,
+        outcome: Literal["completed", "failed", "skipped"],
+        counts: dict[str, int] | None = None,
+        model_id: str | None = None,
+        error_category: str | None = None,
+    ) -> None:
+        """Persist operational metadata only; never accept free-form text or content."""
+        try:
+            safe_counts = {
+                key: value
+                for key, value in list((counts or {}).items())[:12]
+                if re.fullmatch(r"[a-z][a-z0-9_]{0,31}", key)
+                and isinstance(value, int)
+                and not isinstance(value, bool)
+                and 0 <= value <= 1_000_000_000
+            }
+            with self._lock:
+                if not self.read_settings().enabled:
+                    return
+                event = DiagnosticEvent(
+                    occurred_at=self.clock().astimezone(UTC),
+                    execution_id=execution_id,
+                    stage_id=stage_id,
+                    event_type="operational_stage",
+                    stage_name=stage_id,
+                    duration_ms=max(0, min(duration_ms, 86_400_000)),
+                    outcome=outcome,
+                    model_id=model_id,
+                    counts=safe_counts,
+                    failure_code=(
+                        error_category
+                        if error_category and re.fullmatch(r"[a-z][a-z0-9_]{0,63}", error_category)
+                        else None
+                    ),
+                )
+                self.prune()
+                if self.event_count() >= MAX_DIAGNOSTIC_EVENTS:
+                    return
+                self._append_private(event.model_dump_json().encode("utf-8") + b"\n")
+        except Exception:
+            return
+
+    def read_events(self) -> list[DiagnosticEvent]:
+        with self._lock:
+            self.prune()
+            try:
+                payload = self._read_private_file(self.events_path, MAX_DIAGNOSTIC_BYTES)
+            except FileNotFoundError:
+                return []
+            events = []
+            for line in payload.splitlines():
+                try:
+                    events.append(DiagnosticEvent.model_validate_json(line))
+                except Exception:
+                    continue
+            return events
 
     def record_document_answer_validation(
         self,

@@ -4,10 +4,15 @@ import type {
   ApiErrorEnvelope,
   ArtifactPreview,
   CodingFilePayload,
+  CodingExecutionApproval,
   CodingOperation,
   CodingResult,
   ConnectivityResponse,
   DiagnosticsSettings,
+  DetailedCapture,
+  DetailedCaptureMode,
+  ExecutionDetail,
+  PersistedExecutionEvent,
   DeleteApproval,
   DocumentInfo,
   EmbeddingVerification,
@@ -90,14 +95,58 @@ export const api = {
   downloadDiagnostics: async () => {
     const response = await fetch("/api/settings/diagnostics/download");
     if (!response.ok) throw new Error("Diagnostic logs could not be downloaded.");
-    return response.blob();
+    const payload: unknown = await response.json();
+    return new Blob([JSON.stringify(payload, null, 2)], { type: "application/json" });
   },
+
+  executionCapture: (executionId: string) =>
+    request<DetailedCapture>(`/api/execution-captures/${encodeURIComponent(executionId)}`),
+
+  executionHistory: (limit = 200) =>
+    request<{ records: PersistedExecutionEvent[] }>(`/api/execution-history?limit=${limit}`),
+
+  executionDetail: (executionId: string) =>
+    request<ExecutionDetail>(`/api/execution-history/${encodeURIComponent(executionId)}`),
+
+  clearExecutionCaptures: () =>
+    request<{ cleared_captures: number }>("/api/execution-captures", { method: "DELETE" }),
+
+  clearAllObservabilityData: () =>
+    request<{
+      cleared_captures: number;
+      cleared_diagnostic_events: number;
+      cleared_audit_events: number;
+    }>("/api/observability-data", { method: "DELETE" }),
+
+  detailedCaptureSettings: () =>
+    request<{ mode: DetailedCaptureMode }>("/api/settings/detailed-capture"),
+
+  updateDetailedCaptureSettings: (mode: DetailedCaptureMode) =>
+    request<{ mode: DetailedCaptureMode }>("/api/settings/detailed-capture", {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ mode }),
+    }),
 
   setModelDefault: (pipeline: PipelineId, modelId: string) =>
     request<void>("/api/platform/model-default", {
       method: "PUT",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ pipeline, model_id: modelId }),
+    }),
+
+  updateInternetAccess: (allowInternet: boolean) =>
+    request<{
+      permissions: PlatformStatus["network_permissions"];
+      enforcement: string;
+    }>("/api/platform/network-permissions", {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        allow_internet: allowInternet,
+        allow_model_downloads: false,
+        allow_python_package_install: false,
+      }),
     }),
 
   requestModelRemovalApproval: (modelId: string) =>
@@ -139,12 +188,29 @@ export const api = {
       headers: { "X-Approval-ID": approvalId },
     }),
 
-  askDocument: (documentId: string, question: string) =>
+  askDocument: (documentId: string, question: string, captureDetails = false) =>
     request<Answer>(`/api/documents/${documentId}/questions`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ question }),
+      body: JSON.stringify({ question, capture_details: captureDetails }),
     }),
+
+  askDocuments: (documentIds: string[], question: string, captureDetails = false) =>
+    documentIds.length === 1
+      ? request<Answer>(`/api/documents/${documentIds[0]}/questions`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ question, capture_details: captureDetails }),
+        })
+      : request<Answer>("/api/documents/questions", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            document_ids: documentIds,
+            question,
+            capture_details: captureDetails,
+          }),
+        }),
 
   prepareArtifactPreview: (
     documentId: string,
@@ -181,11 +247,12 @@ export const api = {
       { method: "POST" },
     ),
 
-  analyzeVision: (files: File[], taskKind: VisionTaskKind, question?: string) => {
+  analyzeVision: (files: File[], taskKind: VisionTaskKind, question?: string, captureDetails = false) => {
     const form = new FormData();
     files.forEach((file) => form.append("files", file, file.name));
     form.set("task_kind", taskKind);
     if (question?.trim()) form.set("question", question.trim());
+    form.set("capture_details", String(captureDetails));
     return request<VisionBatchResult>("/api/vision/analyze", { method: "POST", body: form });
   },
 
@@ -194,14 +261,38 @@ export const api = {
     code: string,
     task: string,
     inputFiles?: CodingFilePayload[],
+    approvalId?: string,
+    captureDetails = false,
   ) =>
     request<CodingResult>("/api/coding/tasks", {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: {
+        "Content-Type": "application/json",
+        ...(approvalId ? { "X-Approval-ID": approvalId } : {}),
+      },
       body: JSON.stringify({
         operation,
         code,
         task,
+        capture_details: captureDetails,
+        ...(inputFiles && inputFiles.length > 0 ? { input_files: inputFiles } : {}),
+      }),
+    }),
+
+  requestCodingExecutionApproval: (
+    code: string,
+    task: string,
+    inputFiles?: CodingFilePayload[],
+    captureDetails = false,
+  ) =>
+    request<CodingExecutionApproval>("/api/coding/execution-approval", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        operation: "execute",
+        code,
+        task,
+        capture_details: captureDetails,
         ...(inputFiles && inputFiles.length > 0 ? { input_files: inputFiles } : {}),
       }),
     }),
@@ -220,8 +311,11 @@ export const api = {
     return request<ProposedPlan>("/api/workflows/plan", { method: "POST", body });
   },
 
-  executeWorkflowPlan: (planId: string) =>
-    request<WorkflowRunResult>(`/api/workflows/${planId}/execute`, { method: "POST" }),
+  executeWorkflowPlan: (planId: string, captureDetails = false) =>
+    request<WorkflowRunResult>(
+      `/api/workflows/${planId}/execute?capture_details=${captureDetails ? "true" : "false"}`,
+      { method: "POST" },
+    ),
 
   getWorkflowExecution: (planId: string) =>
     request<WorkflowExecutionSnapshot>(`/api/workflows/${planId}`),

@@ -3,6 +3,7 @@ import { api, ApiRequestError } from "./api/client";
 import type {
   Answer,
   ArtifactPreview,
+  DetailedCaptureMode,
   DocumentInfo,
   InternetAvailability,
   ModelTrace,
@@ -60,6 +61,7 @@ export default function App() {
 
   // Document Intelligence state
   const [selectedDocId, setSelectedDocId] = useState("");
+  const [selectedDocIds, setSelectedDocIds] = useState<string[]>([]);
   const [question, setQuestion] = useState("");
   const [answer, setAnswer] = useState<Answer | null>(null);
   const [answerKind, setAnswerKind] = useState<"answer" | "summary">("answer");
@@ -81,6 +83,7 @@ export default function App() {
 
   // Session-observed execution log (strictly real backend responses from this session)
   const [sessionRecords, setSessionRecords] = useState<SessionExecutionRecord[]>([]);
+  const [detailedCaptureMode, setDetailedCaptureMode] = useState<DetailedCaptureMode>("off");
 
   // Global busy, error & human-approval dialog state
   const [busyAction, setBusyAction] = useState("");
@@ -101,11 +104,25 @@ export default function App() {
     [],
   );
 
+  const refreshCaptureMode = useCallback(async () => {
+    try {
+      const result = await api.detailedCaptureSettings();
+      setDetailedCaptureMode(result.mode);
+    } catch {
+      // Preserve current mode indicator if settings endpoint is temporarily unavailable.
+    }
+  }, []);
+
   const refreshPlatform = useCallback(async () => {
     try {
-      const [models, status] = await Promise.all([api.platformModels(), api.platformStatus()]);
+      const [models, status, captureRes] = await Promise.all([
+        api.platformModels(),
+        api.platformStatus(),
+        api.detailedCaptureSettings().catch(() => ({ mode: "off" as DetailedCaptureMode })),
+      ]);
       setPlatformModels(models);
       setPlatformStatus(status);
+      setDetailedCaptureMode(captureRes.mode);
     } catch {
       // Handled gracefully by individual workspaces showing unavailable states.
     }
@@ -264,6 +281,7 @@ export default function App() {
         ...items.filter((item) => item.document_id !== created.document_id),
       ]);
       setSelectedDocId(created.document_id);
+      setSelectedDocIds([created.document_id]);
       return created;
     } catch (cause) {
       setGlobalError(cause instanceof Error ? cause.message : "The document could not be uploaded.");
@@ -273,8 +291,14 @@ export default function App() {
     }
   }
 
-  async function askDocument(text: string, kind: "answer" | "summary") {
-    if (!selectedDocId || !text.trim()) return;
+  async function askDocument(text: string, kind: "answer" | "summary", captureDetails = false) {
+    const activeIds =
+      selectedDocIds.length > 0 ? selectedDocIds : selectedDocId ? [selectedDocId] : [];
+    if (activeIds.length === 0 || !text.trim()) return;
+    if (kind === "summary" && activeIds.length > 1) {
+      setGlobalError("Full-document summary supports one document at a time.");
+      return;
+    }
     setQuestion(text);
     setAnswer(null);
     setAnswerKind(kind);
@@ -282,18 +306,26 @@ export default function App() {
     setErrorTrace([]);
     setBusyAction(kind === "summary" ? "summarize" : "answer");
     try {
-      const result = await api.askDocument(selectedDocId, text);
+      const result =
+        kind === "summary"
+          ? await api.askDocument(activeIds[0], text, captureDetails)
+          : await api.askDocuments(activeIds, text, captureDetails);
       setAnswer(result);
       recordSession({
         workspace: "documents",
         category: "document",
-        title: kind === "summary" ? "Document full summary" : "Document Q&A",
+        title:
+          kind === "summary"
+            ? "Document full summary"
+            : activeIds.length > 1
+              ? `Multi-document Q&A (${activeIds.length} docs)`
+              : "Document Q&A",
         status: result.status === "answered" ? "completed" : "insufficient_evidence",
         summary:
           result.status === "answered"
             ? `${result.claims.length} evidence-linked claim(s) returned`
             : (result.message ?? "Insufficient evidence"),
-        request_id: result.model_trace?.[0]?.request_id ?? null,
+        request_id: result.execution_id ?? result.model_trace?.[0]?.request_id ?? null,
         model_trace: result.model_trace ?? [],
       });
     } catch (cause) {
@@ -312,6 +344,7 @@ export default function App() {
       });
     } finally {
       setBusyAction("");
+      void refreshCaptureMode();
     }
   }
 
@@ -404,8 +437,15 @@ export default function App() {
           await api.approve(approval.approval_id);
           await api.deleteDocument(documentId, approval.approval_id);
           setDocuments((items) => items.filter((item) => item.document_id !== documentId));
+          setSelectedDocIds((prev) => {
+            const next = prev.filter((id) => id !== documentId);
+            if (selectedDocId === documentId) {
+              setSelectedDocId(next[0] ?? "");
+            }
+            return next;
+          });
           if (selectedDocId === documentId) {
-            setSelectedDocId("");
+            setAnswer(null);
             setAnswer(null);
             setArtifactPreview(null);
           }
@@ -430,7 +470,7 @@ export default function App() {
     });
   }
 
-  async function analyzeVision(event: FormEvent<HTMLFormElement>) {
+  async function analyzeVision(event: FormEvent<HTMLFormElement>, captureDetails = false) {
     event.preventDefault();
     if (visionFiles.length === 0 || (visionKind === "visual_question" && !visionQuestion.trim())) {
       return;
@@ -445,7 +485,7 @@ export default function App() {
     setVisionResult(null);
     setBusyAction("vision");
     try {
-      const batch = await api.analyzeVision(visionFiles, visionKind, visionQuestion);
+      const batch = await api.analyzeVision(visionFiles, visionKind, visionQuestion, captureDetails);
       setVisionResult(batch);
       const first = batch.results[0];
       recordSession({
@@ -456,7 +496,7 @@ export default function App() {
         summary: first
           ? `Model ${first.model_id} analyzed ${batch.results.length} image${batch.results.length === 1 ? "" : "s"}`
           : "Visual analysis completed",
-        request_id: batch.model_trace[0]?.request_id ?? null,
+        request_id: batch.execution_id ?? batch.model_trace[0]?.request_id ?? null,
         model_trace: batch.model_trace,
       });
     } catch (cause) {
@@ -475,6 +515,7 @@ export default function App() {
       });
     } finally {
       setBusyAction("");
+      void refreshCaptureMode();
     }
   }
 
@@ -532,6 +573,8 @@ export default function App() {
             uploading={busyAction === "upload"}
             removeDocument={promptRemoveDocument}
             runtimeSnapshot={runtimeSnapshot}
+            detailedCaptureMode={detailedCaptureMode}
+            onCaptureConsumed={() => void refreshCaptureMode()}
             onSendCodeToCoding={handleSendCodeToCoding}
             onRecordSession={recordSession}
           />
@@ -541,17 +584,27 @@ export default function App() {
           <DocumentWorkspace
             documents={documents}
             selectedId={selectedDocId}
+            selectedIds={selectedDocIds}
             selectedDocument={selectedDocument}
             answer={answer}
             answerKind={answerKind}
             question={question}
             busyAction={busyAction}
+            detailedCaptureMode={detailedCaptureMode}
             artifactObjective={artifactObjective}
             artifactFormat={artifactFormat}
             artifactPreview={artifactPreview}
             artifactLink={artifactLink}
             setSelectedId={(id) => {
               setSelectedDocId(id);
+              setSelectedDocIds(id ? [id] : []);
+              setAnswer(null);
+              setArtifactPreview(null);
+            }}
+            setSelectedIds={(ids) => {
+              const unique = Array.from(new Set(ids)).slice(0, 8);
+              setSelectedDocIds(unique);
+              setSelectedDocId((prev) => (prev && unique.includes(prev) ? prev : (unique[0] ?? "")));
               setAnswer(null);
               setArtifactPreview(null);
             }}
@@ -573,6 +626,7 @@ export default function App() {
             question={visionQuestion}
             result={visionResult}
             busy={busyAction === "vision"}
+            detailedCaptureMode={detailedCaptureMode}
             setFiles={(files) => {
               setVisionFiles(files);
               setVisionResult(null);
@@ -597,7 +651,23 @@ export default function App() {
             inputFiles={codingInputFiles}
             setInputFiles={setCodingInputFiles}
             platformModels={platformModels}
+            detailedCaptureMode={detailedCaptureMode}
+            onCaptureConsumed={() => void refreshCaptureMode()}
             onRecordSession={recordSession}
+            onRequestConfirm={(req) => {
+              setConfirmRequest({
+                ...req,
+                onConfirm: async () => {
+                  setConfirmBusy(true);
+                  try {
+                    await req.onConfirm();
+                  } finally {
+                    setConfirmBusy(false);
+                    setConfirmRequest(null);
+                  }
+                },
+              });
+            }}
           />
         )}
 
@@ -629,6 +699,21 @@ export default function App() {
           <ExecutionAuditWorkspace
             sessionRecords={sessionRecords}
             runtimeSnapshot={runtimeSnapshot}
+            onClearSessionRecords={() => setSessionRecords([])}
+            onRequestConfirm={(req) => {
+              setConfirmRequest({
+                ...req,
+                onConfirm: async () => {
+                  setConfirmBusy(true);
+                  try {
+                    await req.onConfirm();
+                  } finally {
+                    setConfirmBusy(false);
+                    setConfirmRequest(null);
+                  }
+                },
+              });
+            }}
           />
         )}
 
@@ -639,6 +724,8 @@ export default function App() {
             networkConnection={networkConnection}
             internetState={internetState}
             runtimeSnapshot={runtimeSnapshot}
+            detailedCaptureMode={detailedCaptureMode}
+            onCaptureModeChange={setDetailedCaptureMode}
             onRefresh={refreshPlatform}
             onRefreshRuntime={() => void pollRuntimeOnce()}
             onNavigate={navigate}
